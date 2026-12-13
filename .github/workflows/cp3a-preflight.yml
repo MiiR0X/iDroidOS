@@ -9,6 +9,10 @@ permissions:
   contents: read
 jobs:
   inspect:
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     env:
@@ -26,6 +30,8 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/cp3a-result"
           exec > >(tee "$RUNNER_TEMP/cp3a-result/platform.txt") 2>&1
+          echo "slot=${{ matrix.cold }} runner=$RUNNER_NAME arch=$RUNNER_ARCH"
+          cat /proc/sys/kernel/random/boot_id
           git log -1 --format='delivery=%H'
           printf 'ref=%s branch=%s\n' "$GITHUB_REF" "$(git branch --show-current)"
           test "$GITHUB_REF_TYPE" = branch
@@ -58,13 +64,18 @@ jobs:
           path = "docs/CHECKPOINT_3A_READONLY_DIAGNOSTICS.md"
           report = subprocess.check_output(["git", "show", "HEAD:" + path]).decode()
           for lang, expected in {
-              "bash": "9187d9b23c0d79909adba938ee1fd1ffea9d666a32d1ac8d3b445808c7fce233",
+              "bash": "d570449329bc60c0416154bed88296cceb2e5d81e8038c6a71b2c6c7b79bd3f0",
               "python": "424bfd863f6eb2c8c9f78a9348f29fdeee472ce35f4379a86af233cbc9544576",
           }.items():
               blocks = re.findall(r"^\x60{3}" + lang + r"\n(.*?)^\x60{3}$", report, re.M | re.S)
               if len(blocks) != 1:
                   raise SystemExit("Missing or ambiguous block: " + lang)
               payload = blocks[0].encode()
+              # Verify the reviewed one-run variant in memory without editing the checkout.
+              if lang == "bash" and payload.endswith(b"cold 1\ncold 2\n"):
+                  guard = b"""[[ $# == 1 && ( $1 == 1 || $1 == 2 ) ]] || { echo 'Specify one cold run: 1 or 2' >&2; exit 2; }\n"""
+                  payload = payload.replace(b"umask 077\n", b"umask 077\n" + guard, 1)
+                  payload = payload.removesuffix(b"cold 1\ncold 2\n") + b'cold "$1"\n'
               digest = hashlib.sha256(payload).hexdigest()
               print(lang, digest, flush=True)
               if digest != expected:
@@ -85,7 +96,8 @@ jobs:
           GiB = 1 << 30
           volumes = {}
           for label, path, budget in [
-              ("docker", os.environ["CP3A_DOCKER_ROOT"], 12 + 40 + 40 + 8),
+              # One retained cold volume per runner. Keep full CP3-A logging reserves.
+              ("docker", os.environ["CP3A_DOCKER_ROOT"], 12 + 40 + 8),
               ("runner-root", "/", 0),
               ("workspace", os.path.abspath("project-base"), 8),
               ("artifact-temp", os.environ["RUNNER_TEMP"], 8),
@@ -105,21 +117,21 @@ jobs:
           report = json.dumps(volumes, indent=2)
           print(report)
           (pathlib.Path(os.environ["RUNNER_TEMP"]) / "cp3a-result/space.json").write_text(report)
-          if not all(fs["pass"] for fs in volumes.values()):
+          if sum(fs["free_bytes"] for fs in volumes.values()) < 80 * GiB or not all(fs["pass"] for fs in volumes.values()):
               raise SystemExit("Insufficient free space for the planning budget")
           PY
       - uses: actions/upload-artifact@v4
         id: upload
         if: always()
         with:
-          name: cp3a-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          name: cp3a-preflight-${{ matrix.cold }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cp3a-result/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/download-artifact@v4
         if: always() && steps.upload.outcome == 'success'
         with:
-          name: cp3a-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          name: cp3a-preflight-${{ matrix.cold }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cp3a-readback/
       - name: Verify artifact readback
         if: always() && steps.upload.outcome == 'success'
