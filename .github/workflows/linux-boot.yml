@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Standalone Linux boot
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/standalone-linux-host]
+permissions:
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build original ikernel and fwprep
+        run: docker build -t idroid-checkpoint .
+      - name: Boot iOS and observe launchd spawning a process
+        run: bash scripts/check-linux-boot.sh
