@@ -518,6 +518,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   if (rq.id >= 2800 && rq.id < 2900) {
     ReplySpec sp;
     if (iokit::serve(kind, rq, sp)) {
+      if (sp.ret)
+        ILOG(kBoot, "boot iokit_error pid=%d routine=%u code=%#x", proc::self_pid(), rq.id, (unsigned)sp.ret);
       *reply_notifier = sp.reply_notifier;
       n = r.spec(sp);
       return 0;
@@ -807,6 +809,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   }
   ILOG(kMissing, "MIG %u %s on kobject %d", rq.id, routine_name(rq.id), static_cast<int>(kind));
   n = r.simple(MIG_BAD_ID);
+  ILOG(kBoot, "boot mig_error pid=%d routine=%u code=%d", proc::self_pid(), rq.id, MIG_BAD_ID);
   (void)c;
   (void)KERN_NOT_SUPPORTED;
   return 0;

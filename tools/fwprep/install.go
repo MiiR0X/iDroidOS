@@ -4,8 +4,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -127,6 +129,13 @@ func install(args []string) error {
 	if err != nil {
 		return err
 	}
+	if os.Getenv("IDROID_BOOT_DIAGNOSTICS") == "1" {
+		err = logLaunchdDigest(im, fw.systemImage)
+		if err != nil {
+			im.Close()
+			return fmt.Errorf("hash source launchd: %w", err)
+		}
+	}
 	// The volume's root has a .file (a placeholder of the APFS driver's) no root has.
 	err = extract(im, "", *root, func(rel string) bool { return rel == ".file" }, progressBytes)
 	im.Close()
@@ -217,6 +226,28 @@ func install(args []string) error {
 }
 
 func step(name string) { fmt.Println("step", name) }
+
+// Read the original bytes from the open IPSW System member before rootfs preparation.
+func logLaunchdDigest(im *image, member string) error {
+	r, err := im.reader()
+	if err != nil {
+		return err
+	}
+	entry, err := r.Lookup("sbin/launchd")
+	if err != nil {
+		return err
+	}
+	f, err := r.OpenFileID(entry.ID)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	if _, err := io.CopyN(h, io.NewSectionReader(f, 0, f.Size), f.Size); err != nil {
+		return err
+	}
+	fmt.Printf("boot source_launchd member=%s sha256=%x\n", member, h.Sum(nil))
+	return nil
+}
 
 func progressBytes(files, bytes int64) { fmt.Printf("progress %d %d\n", bytes, files) }
 

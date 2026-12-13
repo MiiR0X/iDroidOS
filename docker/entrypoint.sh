@@ -67,6 +67,10 @@ if [ "$WEB_PORT" != "0" ]; then
 fi
 
 if [ "$#" -gt 0 ]; then
+  if [[ ${IDROID_BOOT_DIAGNOSTICS:-0} == 1 ]]; then
+    digest=$(sha256sum "$ROOT_DIR/sbin/launchd")
+    printf 'boot prepared_launchd sha256=%s\n' "${digest%% *}"
+  fi
   exec ikernel --root "$ROOT_DIR" --panel-port "$PANEL_PORT" --refresh "$REFRESH" "$@"
 fi
 

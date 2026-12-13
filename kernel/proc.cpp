@@ -104,6 +104,7 @@ struct Table {
 
 Table* g;
 int g_self = 0;  // slot (== task) of this process
+std::atomic<bool> awaiting_guest_trap{false};
 
 Proc& self() { return g->procs[g_self]; }
 
@@ -276,6 +277,12 @@ void init_first(int32_t pid) {
 
 int32_t self_pid() { return self().pid; }
 
+void trace_first_guest_trap(uint64_t pc) {
+  if (awaiting_guest_trap.load(std::memory_order_relaxed) && awaiting_guest_trap.exchange(false))
+    logf("boot first_guest_trap pid=%d linux=%d pc=%#llx path=%s", self().pid, getpid(),
+         (unsigned long long)pc, self().path);
+}
+
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
@@ -309,6 +316,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
+  ILOG(kBoot, "boot exec pid=%d ppid=%d linux=%d linux_ppid=%d path=%s", self().pid,
+       self().ppid, getpid(), getppid(), path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -327,6 +336,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     on_exit(127 << 8);
     _exit(127);
   }
+  ILOG(kBoot, "boot macho_mapped pid=%d mh=%#llx path=%s", self().pid, (unsigned long long)exe.mh, path_buf);
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
   // is the profile of daemons that have none of their own yet: it restricts nothing, and
@@ -369,11 +379,16 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   threads::GuestRegs r{};
   r.pc = dyld.entry;
   r.sp = sp;
+  if (log_on(Log::kBoot)) {
+    logf("boot dyld_handoff pid=%d pc=%#llx path=%s", self().pid, (unsigned long long)r.pc, path_buf);
+    awaiting_guest_trap.store(true);
+  }
   idroid_enter_guest_regs(&r.x[0]);
 }
 
 void on_exit(int status) {
   if (!g) return;
+  ILOG(kBoot, "boot exit pid=%d linux=%d status=%d path=%s", self().pid, getpid(), status, self().path);
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   {
@@ -816,6 +831,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
+    ILOG(kBoot, "boot spawn pid=%d ppid=%d linux=%d linux_ppid=%d path=%s", pid, self().pid, host, getpid(), gpath);
     return finish(trap::Sys::ok());
   }
 
@@ -932,6 +948,7 @@ trap::Sys fork() {
     Proc& p = g->procs[pslot];
     if (p.used && p.pid == pid) p.host_pid = host;
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
+    ILOG(kBoot, "boot fork pid=%d ppid=%d linux=%d linux_ppid=%d path=%s", pid, self().pid, host, getpid(), self().path);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
@@ -1265,6 +1282,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       }
     }
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
+    ILOG(kBoot, "boot wait pid=%d child=%d child_linux=%d linux_wait_status=%d", self().pid, out_pid, r, st);
     if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     int dst = wait_status_to_darwin(st);

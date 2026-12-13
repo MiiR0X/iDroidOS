@@ -9,6 +9,7 @@
 namespace idroid {
 
 enum class Log : uint32_t {
+  kBoot = 1u << 8,     // process lifecycle and first guest trap after dyld handoff
   kTrap = 1u << 0,     // every trap with arguments and result
   kMissing = 1u << 1,  // unimplemented traps, sysctls, MIG routines
   kLoad = 1u << 2,     // loader decisions

@@ -15,6 +15,7 @@ namespace idroid::proc {
 // Sets up the process table with the first process (pid 1, task 0).
 void init_first(int32_t pid);
 int32_t self_pid();
+void trace_first_guest_trap(uint64_t pc);
 
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").

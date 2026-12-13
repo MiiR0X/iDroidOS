@@ -52,6 +52,7 @@ const char* mach_name(int n) {
 }
 
 void dispatch(ucontext_t* uc) {
+  if (log_on(Log::kBoot)) proc::trace_first_guest_trap(uc->uc_mcontext.pc);
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
@@ -88,6 +89,9 @@ void dispatch(ucontext_t* uc) {
          (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
     if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
     uint64_t kr = mach(c, n, a);
+    if (kr && (n == gen::M_mach_msg2_trap || n == gen::M_mach_msg_trap || n == gen::M_mach_msg_overwrite_trap))
+      ILOG(kBoot, "boot mach_msg_error pid=%d syscall=%s code=%#llx", proc::self_pid(),
+           mach_name(n), (unsigned long long)kr);
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
@@ -129,6 +133,9 @@ void dispatch(ucontext_t* uc) {
     return;
   }
   Sys r = bsd(c, n, a);
+  if (r.err)
+    ILOG(kBoot, "boot bsd_error pid=%d linux=%d syscall=%s number=%d errno=%d",
+         proc::self_pid(), getpid(), bsd_name(n), n, (int)r.err);
   ILOG(kTrap, "[%d] %s(%#llx, %#llx, %#llx, %#llx) = %s%#llx", c.th ? c.th->host_tid : 0,
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",

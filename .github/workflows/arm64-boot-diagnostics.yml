@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CP2 ARM64 cold boots
+on:
+  workflow_dispatch:
+  push:
+    branches: [checkpoint-2-diagnostics]
+    paths:
+      - .github/workflows/arm64-boot-diagnostics.yml
+permissions:
+  contents: read
+jobs:
+  boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      IDROID_DIAG_DIR: ${{ github.workspace }}/build/diagnostics
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify native runner and build image
+        run: |
+          test "$(uname -sm)" = 'Linux aarch64'
+          docker info --format '{{.Architecture}}'
+          docker build -t idroid-checkpoint .
+      - name: Observe cold boot
+        run: bash scripts/check-linux-boot.sh
+      - name: Stage diagnostic files and validate completeness
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          dirs=("$IDROID_DIAG_DIR"/boot.*)
+          [[ ${#dirs[@]} == 1 && -d ${dirs[0]} ]]
+          mkdir "$RUNNER_TEMP/upload"
+          dest="$RUNNER_TEMP/upload/$(basename "${dirs[0]}")"
+          mkdir "$dest"
+          missing=0
+          for file in stdout.log stderr.log events.log processes.log host.txt container.id stop-reason state.json summary.json; do
+            src="${dirs[0]}/$file"
+            if [[ -f $src && ! -L $src ]]; then
+              cp -- "$src" "$dest/"
+            else
+              echo "::error::Missing $file"
+              missing=1
+            fi
+          done
+          [[ $missing == 0 ]]
+          jq -e 'has("ExitCode")' "$dest/state.json"
+          jq -e '.matching_launchd == true and (.launchd_sha256.source_launchd | test("^[a-f0-9]{64}$")) and
+                 (.launchd_sha256.source_launchd == .launchd_sha256.prepared_launchd) and
+                 (.processes["1"] | any(.[]; .[1] == "first_guest_trap"))' "$dest/summary.json"
+          test -s "$dest/events.log" && test -s "$dest/processes.log"
+      - id: upload
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cp2-cold-${{ matrix.cold }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/upload/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Link diagnostic archive
+        if: always() && steps.upload.outcome == 'success'
+        run: echo '[Cold boot ${{ matrix.cold }} diagnostics](${{ steps.upload.outputs.artifact-url }})' >> "$GITHUB_STEP_SUMMARY"
