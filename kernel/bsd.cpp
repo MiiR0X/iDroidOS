@@ -55,6 +55,7 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
 int net_lo_closing(int fd);
 bool net_lo_reconnect(int fd);
+bool net_dgram_write(int fd, iovec* iov, int count, Sys* out);
 void net_lo_closed(int port);
 void net_fd_closed(int fd);
 bool net_route_fd(int fd);
@@ -1149,6 +1150,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         t[m] = 0;
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
       }
+      iovec iov{gp<void>(a[1]), a[2]};
+      Sys out;
+      if (net_dgram_write(static_cast<int>(a[0]), &iov, 1, &out)) return out;
       long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0]))) r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
@@ -1200,6 +1204,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           logf("  writev fd %d: %s", static_cast<int>(a[0]), t);
         }
       }
+      Sys out;
+      if (net_dgram_write(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), &out)) return out;
       long r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));
       if (r < 0 && net_lo_reconnect(static_cast<int>(a[0])))
         r = writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]));

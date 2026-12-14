@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CP3-D local datagrams and cold boots
+on:
+  workflow_dispatch:
+  push:
+    branches: [cp3d-dgram]
+    paths: ['.github/workflows/cp3d-dgram.yml']
+permissions:
+  contents: read
+jobs:
+  boot:
+    if: github.ref == 'refs/heads/cp3d-dgram' && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: f8ecb5973dad928038721b3396898c1793b417fd
+      SLOT: ${{ matrix.cold }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify native runner and shared disk budget
+        run: |
+          set -u
+          mkdir -p build/cp3d "$RUNNER_TEMP/evidence"
+          exec > >(tee "$RUNNER_TEMP/evidence/platform.txt") 2>&1
+          echo "slot=$SLOT sha=$GITHUB_SHA base=$BASE"
+          cat /proc/sys/kernel/random/boot_id
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code "$BASE" HEAD -- Dockerfile docker tools/fwprep CMakeLists.txt kernel ':!kernel/bsd.cpp' ':!kernel/bsd_net.cpp'
+          uname -srm
+          test "$(uname -sm)" = 'Linux aarch64'
+          docker info --format 'os={{.OSType}} arch={{.Architecture}} root={{.DockerRootDir}}'
+          test "$(docker info --format '{{.OSType}}')" = linux
+          case $(docker info --format '{{.Architecture}}') in arm64|aarch64) ;; *) exit 1 ;; esac
+          endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          [[ ${DOCKER_HOST:-$endpoint} == unix://* ]]
+          root=$(docker info --format '{{.DockerRootDir}}')
+          # Never add together the free space reported for mount aliases.
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$root"; do
+            sudo -n df -B1 --output=source,avail,target -- "$dir"
+            free=$(sudo -n df -B1 --output=avail -- "$dir" | tail -1)
+            (( free >= 80 * 1024**3 ))
+          done
+          sha256sum kernel/bsd.cpp kernel/bsd_net.cpp tests/host/dgramtest.cpp
+      - name: Compare original and patched BSD calls on full local datagram queues
+        run: |
+          set -u
+          docker build --target ikernel-builder -t cp3d-builder .
+          for f in bsd.cpp bsd_net.cpp; do git show "$BASE:kernel/$f" > "build/cp3d/$f"; done
+          cp tests/host/dgramtest.cpp build/cp3d/
+          docker run --rm --network none -v "$PWD/build/cp3d:/src/tests/host:ro" cp3d-builder bash -euc '
+            cd /build/CMakeFiles/ikernel.dir/kernel
+            sha256sum /build/ikernel
+            objects=()
+            for f in *.o; do
+              case "$f" in main.cpp.o|bsd.cpp.o|bsd_net.cpp.o) continue ;; esac
+              objects+=("$f")
+            done
+            cxx=(g++ -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -fno-stack-protector
+                 -I/src/kernel -UNDEBUG)
+            echo "baseline"
+            "${cxx[@]}" /src/tests/host/dgramtest.cpp /src/tests/host/bsd.cpp /src/tests/host/bsd_net.cpp "${objects[@]}" -o /tmp/baseline
+            /tmp/baseline --baseline
+            echo "patched"
+            "${cxx[@]}" /src/tests/host/dgramtest.cpp bsd.cpp.o bsd_net.cpp.o "${objects[@]}" -o /tmp/patched
+            /tmp/patched
+          ' | tee "$RUNNER_TEMP/evidence/socket-test.txt"
+      - name: Build and verify one fresh ARM64 container
+        run: |
+          docker build -t cp3d .
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' cp3d)" = linux/arm64
+          cid=$(docker create --security-opt seccomp=unconfined --log-driver=json-file \
+            -e IDROID_WEB_PORT=0 -e IDROID_BOOT_DIAGNOSTICS=1 cp3d \
+            --panel-port 0 --log boot,missing,load,enter,trap --only tzinit /sbin/launchd)
+          echo "$cid" > build/cp3d/cid
+          docker inspect -f '{{.Id}} {{range .Mounts}}{{.Destination}} {{.Name}}{{end}}' "$cid" \
+            | tee "$RUNNER_TEMP/evidence/container.txt"
+          docker cp "$cid:/usr/local/bin/ikernel" build/cp3d/ikernel
+          test "$(sha256sum build/cp3d/ikernel | cut -d' ' -f1)" = "$(awk 'NR==1 {print $1}' "$RUNNER_TEMP/evidence/socket-test.txt")"
+      - name: Observe one cold boot and mark the stop boundary
+        run: |
+          set -u
+          dest="$RUNNER_TEMP/evidence"
+          cid=$(cat build/cp3d/cid)
+          trap 'docker stop -t 10 "$cid" >/dev/null || true' EXIT
+          docker start "$cid" >/dev/null
+          docker logs -f --timestamps "$cid" 2>&1 | grep -a --line-buffered -E '^[-:.0-9TZ]+ boot first_guest_trap pid=1 .* path=/sbin/launchd$' > build/cp3d/launchd.log &
+          watcher=$!
+          deadline=$((SECONDS + 1800))
+          window=0
+          reason=container_exit
+          while [[ $(docker inspect -f '{{.State.Running}}' "$cid") == true ]]; do
+            if (( window == 0 )) && [[ -s build/cp3d/launchd.log ]]; then
+              window=$((SECONDS + 360))
+              echo 'launchd trapped, observing for six minutes'
+            fi
+            date -u +%FT%T.%NZ >> "$dest/processes.log"
+            docker top "$cid" -eo pid,ppid,stat,comm >> "$dest/processes.log" || break
+            if (( SECONDS >= deadline )); then reason=time_limit; break; fi
+            if (( window > 0 && SECONDS >= window )); then reason=guest_window; break; fi
+            sleep 10
+          done
+          if [[ $(docker inspect -f '{{.State.Running}}' "$cid") == true ]]; then
+            [[ "$reason" != container_exit ]] || reason=collector_error
+            date -u +%FT%T.%NZ > "$dest/stop-request.utc"
+            docker stop -t 10 "$cid" >/dev/null
+          fi
+          trap - EXIT
+          wait "$watcher" || echo 'launchd marker unavailable' > "$dest/watcher-error"
+          echo "$reason" > "$dest/stop-reason"
+          docker inspect -f '{{json .State}}' "$cid" > "$dest/state.json"
+          docker logs --timestamps "$cid" > build/cp3d/stdout.log 2> build/cp3d/stderr.log
+      - name: Retain structured events and numeric trap lines only
+        if: always()
+        run: |
+          dest="$RUNNER_TEMP/evidence"
+          cp "$dest/state.json" "$dest/stop-reason" build/cp3d/
+          # Exclude write payloads, guest console output and firmware files.
+          LC_ALL=C grep -aE '^[-:.0-9TZ]+ \[[0-9]+\] (> )?(mach )?[a-zA-Z0-9_]+\([0-9a-fx, ]*\)( = (errno )?[0-9a-fx]+)?$' \
+            build/cp3d/stderr.log > "$dest/calls.txt" || test "$?" = 1
+          python3 scripts/summarize-linux-boot.py build/cp3d || status=$?
+          cp build/cp3d/events.log build/cp3d/summary.json "$dest/"
+          jq '{matching_launchd, stop_reason, processes:(.processes|length)}' "$dest/summary.json"
+          test "${status:-0}" = 0
+          test -s "$dest/calls.txt"
+          test "$(cat "$dest/stop-reason")" = guest_window
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cp3d-cold-${{ matrix.cold }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+          retention-days: 7

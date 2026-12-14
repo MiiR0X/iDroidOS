@@ -1086,6 +1086,20 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
+// write and writev on a connected local datagram socket have the same queue
+// semantics as sendto. Keep the blocking mode of the shared descriptor intact.
+bool net_dgram_write(int fd, iovec* iov, int count, Sys* out) {
+  if (count <= 0 || count > 1024 || !local_dgram(fd)) return false;
+  msghdr msg{};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = count;
+  auto send = [&] { return sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL); };
+  long r = send();
+  if (r < 0 && net_lo_reconnect(fd)) r = send();
+  *out = sent(true, r);
+  return true;
+}
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
