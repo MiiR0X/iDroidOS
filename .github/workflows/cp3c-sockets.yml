@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CP3-C tzinit observation
+on:
+  workflow_dispatch:
+  push:
+    branches: [cp3c-sockets]
+    paths: ['.github/workflows/cp3c-sockets.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 65
+    env:
+      BASE: f8ecb5973dad928038721b3396898c1793b417fd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE }}
+          path: project-base
+          persist-credentials: false
+      - name: Check revisions, architecture, Docker and tools
+        run: |
+          mkdir "$RUNNER_TEMP/cp3a-result"
+          exec > >(tee "$RUNNER_TEMP/cp3a-result/platform.txt") 2>&1
+          echo "slot=${{ matrix.cold }} runner=$RUNNER_NAME arch=$RUNNER_ARCH"
+          cat /proc/sys/kernel/random/boot_id
+          git log -1 --format='delivery=%H'
+          printf 'ref=%s branch=%s\n' "$GITHUB_REF" "$(git branch --show-current)"
+          test "$GITHUB_REF_TYPE" = branch
+          test "$(git branch --show-current)" = "$GITHUB_REF_NAME"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C project-base log -1 --format='project=%H (pinned detached checkout)'
+          test "$(git -C project-base rev-parse HEAD)" = "$BASE"
+          uname -sm
+          test "$(uname -sm)" = 'Linux aarch64'
+          python3 --version
+          bash --version
+          date --version
+          date --version | grep 'GNU coreutils'
+          docker version --format 'server={{.Server.Version}}'
+          docker info --format 'os={{.OSType}} arch={{.Architecture}} root={{.DockerRootDir}}'
+          test "$(docker info --format '{{.OSType}}')" = linux
+          case "$(docker info --format '{{.Architecture}}')" in arm64|aarch64) ;; *) exit 1 ;; esac
+          endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          case "${DOCKER_HOST:-$endpoint}" in unix://*) ;; *) echo 'Local Docker required'; exit 1 ;; esac
+          for dir in project-base "$RUNNER_TEMP"; do
+            probe=$(mktemp "$dir/.cp3a-write.XXXXXXXX")
+            printf 'cp3a\n' > "$probe"
+            test "$(cat "$probe")" = cp3a
+            rm -- "$probe"
+          done
+      - name: Verify the two reviewed payloads without executing either
+        run: |
+          python3 - <<'PY' | tee "$RUNNER_TEMP/cp3a-result/payloads.txt"
+          import ast, hashlib, pathlib, re, subprocess
+          path = "docs/CHECKPOINT_3A_READONLY_DIAGNOSTICS.md"
+          report = subprocess.check_output(["git", "show", "HEAD:" + path]).decode()
+          for lang, expected in {
+              "bash": "d570449329bc60c0416154bed88296cceb2e5d81e8038c6a71b2c6c7b79bd3f0",
+              "python": "424bfd863f6eb2c8c9f78a9348f29fdeee472ce35f4379a86af233cbc9544576",
+          }.items():
+              blocks = re.findall(r"^\x60{3}" + lang + r"\n(.*?)^\x60{3}$", report, re.M | re.S)
+              if len(blocks) != 1:
+                  raise SystemExit("Missing or ambiguous block: " + lang)
+              payload = blocks[0].encode()
+              # Verify the reviewed one-run variant in memory without editing the checkout.
+              if lang == "bash" and payload.endswith(b"cold 1\ncold 2\n"):
+                  guard = b"""[[ $# == 1 && ( $1 == 1 || $1 == 2 ) ]] || { echo 'Specify one cold run: 1 or 2' >&2; exit 2; }\n"""
+                  payload = payload.replace(b"umask 077\n", b"umask 077\n" + guard, 1)
+                  payload = payload.removesuffix(b"cold 1\ncold 2\n") + b'cold "$1"\n'
+              digest = hashlib.sha256(payload).hexdigest()
+              print(lang, digest, flush=True)
+              if digest != expected:
+                  raise SystemExit("Unreviewed payload: " + lang)
+              if lang == "bash":
+                  subprocess.run(["bash", "-n"], input=payload, check=True)
+                  shell = payload.decode().replace('python3 "$tool/threads.py"', 'sudo -n python3 -I "$GITHUB_WORKSPACE/observe.py"')
+                  pathlib.Path("run-once.sh").write_text(shell)
+              else:
+                  ast.parse(payload)
+                  monitor = payload.decode().replace('b = stat()', "try:\n        fd2 = os.readlink(path / \"fd/2\")\n    except OSError as err:\n        fd2 = {\"path\": str(path / \"fd/2\"), \"errno\": err.errno}\n    syscall = read(path / \"syscall\")\n    b = stat()").replace('stat=a, status=status', 'stat=a, syscall=syscall, fd2=fd2, status=status')
+                  monitor = monitor.replace('    print(json.dumps(result))', '''
+              if result["processes"]["/usr/libexec/tzinit"]["samples"]:
+                  command = ["nsenter", "-t", init, "-n", "--"]
+                  result["limit"] = subprocess.check_output(command + ["cat", "/proc/sys/net/unix/max_dgram_qlen"], text=True).strip()
+                  result["sockets"] = subprocess.check_output(command + ["ss", "-xanpemO"], text=True).splitlines()
+                  result["owners"] = []
+                  for row in rows.splitlines()[1:]:
+                      pid = row.split()[0]
+                      base = Path("/proc") / pid
+                      try:
+                          if not os.path.samefile(base/"ns/pid", Path("/proc")/init/"ns/pid"):
+                              continue
+                          for fd in (base/"fd").iterdir():
+                              try:
+                                  target = os.readlink(fd)
+                                  if target.startswith("socket:["):
+                                      flags = read(base/"fdinfo"/fd.name)
+                                      result["owners"].append([pid, read(base/"comm"), fd.name, target, flags])
+                              except OSError:
+                                  continue
+                      except OSError:
+                          continue
+              print(json.dumps(result))''')
+                  ast.parse(monitor)
+                  pathlib.Path("observe.py").write_text(monitor)
+          PY
+        shell: bash
+      - name: Budget by filesystem
+        shell: bash
+        run: |
+          export CP3A_DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
+          test -n "$CP3A_DOCKER_ROOT"
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          GiB = 1 << 30
+          volumes = {}
+          for label, path, budget in [
+              # One retained cold volume per runner. Keep full CP3-A logging reserves.
+              ("docker", os.environ["CP3A_DOCKER_ROOT"], 12 + 40 + 8),
+              ("runner-root", "/", 0),
+              ("workspace", os.path.abspath("project-base"), 8),
+              ("artifact-temp", os.environ["RUNNER_TEMP"], 8),
+          ]:
+              # Only read stat/df under Docker's potentially root-only directory.
+              prefix = ["sudo", "-n"] if label == "docker" else []
+              def output(*args):
+                  return subprocess.check_output(prefix + list(args), text=True).strip()
+              device = output("stat", "-Lc", "%d", "--", path)
+              free = int(output("df", "-B1", "--output=avail", "--", path).splitlines()[-1])
+              fs = volumes.setdefault(device, {"paths": {}, "free_bytes": free, "required_GiB": 4})
+              fs["paths"][label] = {"path": path, "budget_GiB": budget}
+              fs["free_bytes"] = min(free, fs["free_bytes"])
+              fs["required_GiB"] += budget
+          for fs in volumes.values():
+              fs["pass"] = fs["free_bytes"] >= fs["required_GiB"] * GiB
+          report = json.dumps(volumes, indent=2)
+          print(report)
+          (pathlib.Path(os.environ["RUNNER_TEMP"]) / "cp3a-result/space.json").write_text(report)
+          if sum(fs["free_bytes"] for fs in volumes.values()) < 80 * GiB or not all(fs["pass"] for fs in volumes.values()):
+              raise SystemExit("Insufficient free space for the planning budget")
+          PY
+      - uses: actions/upload-artifact@v4
+        id: upload
+        if: always()
+        with:
+          name: cp3c-sockets-${{ matrix.cold }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cp3a-result/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/download-artifact@v4
+        if: always() && steps.upload.outcome == 'success'
+        with:
+          name: cp3c-sockets-${{ matrix.cold }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cp3a-readback/
+      - name: Verify artifact readback
+        if: always() && steps.upload.outcome == 'success'
+        run: |
+          for f in platform.txt payloads.txt space.json; do
+            test -s "$RUNNER_TEMP/cp3a-result/$f"
+            cmp "$RUNNER_TEMP/cp3a-result/$f" "$RUNNER_TEMP/cp3a-readback/$f"
+          done
+      - name: Observe one cold boot
+        if: success() && github.run_attempt == 1
+        run: |
+          command -v ss
+          command -v nsenter
+          cp docs/CHECKPOINT_3A_READONLY_DIAGNOSTICS.md project-base/docs/
+          cd project-base
+          bash ../run-once.sh ${{ matrix.cold }}
+      - name: Extract thread evidence
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          dirs=(project-base/build/cp3a/cold-*)
+          [[ ${#dirs[@]} == 1 ]]
+          cd "${dirs[0]}"
+          dest="$RUNNER_TEMP/observations"
+          mkdir "$dest"
+          jq -c '{label,utc_ns,mono_ns,limit,sockets,owners,processes:(.processes|map_values({exec,samples:[.samples[]?|{host_pid,unavailable,tasks:[.tasks[]?|{host_tid,stat,syscall,fd2,wchan,identity_ok}]}]}))}' threads.jsonl > "$dest/threads.jsonl"
+          grep -E '\[[0-9]+\] (> )?(readlink|write_nocancel)\(' stderr.log | tail -20 > "$dest/calls.txt"
+          grep -E ' boot (exec|spawn|exit|wait) ' stderr.log > "$dest/lifecycle.txt"
+          cp stop-request.utc state.json stop-reason "$dest/"
+          jq '{matching_launchd,launchd_sha256}' summary.json > "$dest/hash.json"
+          tail -1 "$dest/threads.jsonl" | jq -c '.processes["/usr/libexec/tzinit"]'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: observations-${{ matrix.cold }}
+          path: ${{ runner.temp }}/observations/
+          if-no-files-found: error
+          retention-days: 7
+
