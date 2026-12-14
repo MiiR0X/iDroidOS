@@ -86,12 +86,7 @@ jobs:
                   pathlib.Path("run-once.sh").write_text(shell)
               else:
                   ast.parse(payload)
-                  monitor = payload.decode().replace('b = stat()', '''try:
-        fd2 = os.readlink(path / "fd/2")
-    except OSError as err:
-        fd2 = {"path": str(path / "fd/2"), "errno": err.errno}
-    syscall = read(path / "syscall")
-    b = stat()''').replace('stat=a, status=status', 'stat=a, syscall=syscall, fd2=fd2, status=status')
+                  monitor = payload.decode().replace('b = stat()', "try:\n        fd2 = os.readlink(path / \"fd/2\")\n    except OSError as err:\n        fd2 = {\"path\": str(path / \"fd/2\"), \"errno\": err.errno}\n    syscall = read(path / \"syscall\")\n    b = stat()").replace('stat=a, status=status', 'stat=a, syscall=syscall, fd2=fd2, status=status')
                   ast.parse(monitor)
                   pathlib.Path("observe.py").write_text(monitor)
           PY
