@@ -6,6 +6,8 @@ Initial target device: **Samsung Galaxy S23** (Snapdragon 8 Gen 2, Adreno 740, 8
 
 > **ARM64 Linux research update · 15 December 2026.** On the v0.9 research branch, two cold boots reached an interactive Home Screen. Both opened Settings by touch and returned to SpringBoard with an edge swipe. CP3-H also confirmed warm reopening, a return from Clock and a fresh Settings launch after a controlled termination. The full stability criterion was not met. [CP3-H evidence and limitations](https://github.com/MiiR0X/iDroidOS/blob/cp3h-lifecycle/docs/CHECKPOINT_3H_REPORT.md). These results apply to the cited Linux runner build. Galaxy S23 installation and dual boot remain untested.
 
+See the [current repository status](docs/REPOSITORY_STATUS.md) for the verified state, evidence, and remaining diagnostic work.
+
 ## Project direction
 
 The project does not aim to build a new iOS emulator from scratch. It starts from mechanisms present in [`tiann/iDroid`](https://github.com/tiann/iDroid) and investigates how to run and adapt them in a standalone ARM64 Linux environment.
