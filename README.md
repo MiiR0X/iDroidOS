@@ -4,7 +4,7 @@
 
 Initial target device: **Samsung Galaxy S23** (Snapdragon 8 Gen 2, Adreno 740, 8 GB RAM).
 
-> **Current status (15 December 2026):** Two independent cold ARM64 runs have passed the CP3-D boot milestone. In both runs, `tzinit` exited successfully and guest code execution was confirmed for `SpringBoard` and `backboardd`. Frame output, a visible graphical interface, and input readiness have **not** been verified. Repeated `lockdownd` crashes with `SIGTRAP` are the next investigation target. This is not yet a verified, usable iOS desktop or a ready-to-install operating system.
+> **ARM64 Linux research update · 15 December 2026.** On the v0.9 research branch, two cold boots reached an interactive Home Screen. Both opened Settings by touch and returned to SpringBoard with an edge swipe. CP3-H also confirmed warm reopening, a return from Clock and a fresh Settings launch after a controlled termination. The full stability criterion was not met. [CP3-H evidence and limitations](https://github.com/MiiR0X/iDroidOS/blob/cp3h-lifecycle/docs/CHECKPOINT_3H_REPORT.md). These results apply to the cited Linux runner build. Galaxy S23 installation and dual boot remain untested.
 
 ## Project direction
 
@@ -18,16 +18,16 @@ Linux kernel
       └─ ikernel
           └─ iOS launchd
               └─ iOS userspace
-                  ├─ backboardd (guest code execution reached)
-                  └─ SpringBoard (guest code execution reached)
-                      └─ frame output / interactive UI (not verified)
+                  ├─ backboardd (panel and touch input)
+                  └─ SpringBoard (interactive Home Screen)
+                      └─ Settings (touch, rendering and Home gesture)
 ```
 
 A future Android/iDroidOS dual-boot setup has been considered, but it is not part of the currently verified implementation.
 
 ## Current development status
 
-**Latest completed milestone: CP3-D, 15 December 2026.**
+The rows below describe the linked experiments. Each result applies to its tested revision.
 
 | Checkpoint | Result |
 | --- | --- |
@@ -36,8 +36,10 @@ A future Android/iDroidOS dual-boot setup has been considered, but it is not par
 | CP3-A — cold ARM64 diagnostics | Two cold runs identified the same wait at an eight-byte `write_nocancel(fd=2)` call. Thread snapshots were unavailable because access to `/proc` returned EACCES. |
 | CP3-D — Unix datagram write handling | **Passed 2/2.** The write returned with Darwin errno 55 (ENOBUFS) rather than waiting indefinitely; `tzinit` exited with status 0 in both cold runs. |
 | CP3-D — subsequent guest execution | **Passed 2/2.** `first_guest_trap` reached 175 events in each run; guest code execution was recorded for `SpringBoard` and `backboardd`. |
-| Graphical output / input | Not verified. No confirmed frame output or interactive Home Screen. |
-| `lockdownd` stability | Unresolved. Repeated launches ended in `SIGTRAP`; the cause and impact on the interface are not established. |
+| [CP3-E](https://github.com/MiiR0X/iDroidOS/actions/runs/49619570392) | Both runs delivered only the Apple logo. Each recorded seven `lockdownd` crashes after a failed socket handoff. |
+| [CP3-F](https://github.com/MiiR0X/iDroidOS/actions/runs/49625234189) | Both v0.9 runs showed the Home Screen. Each `lockdownd` instance acquired three descriptors and remained alive during observation. |
+| [CP3-G](https://github.com/MiiR0X/iDroidOS/actions/runs/49629979112) | Settings opened and returned to Home in both runs. In the second, the background app later received SIGKILL. |
+| [CP3-H](https://github.com/MiiR0X/iDroidOS/actions/runs/49639881263) | **Partial.** Both runs preserved the General page across app switches. The earlier spontaneous SIGKILL did not recur. Three early exits remain unexplained. |
 | Galaxy S23 device validation | Not yet performed. |
 
 ### CP3-D: resolving the `tzinit` wait
@@ -57,25 +59,21 @@ In both independent cold ARM64 runs:
 
 The two runs used separate ARM64 hosts, boot IDs, containers, and anonymous `/data` volumes. The `ikernel` hash was identical in both runs. The experiment stopped after its observation window; this is evidence of process execution, not proof of a functioning graphical interface.
 
-### Remaining CP3-D findings
+### From CP3-D to an interactive Home Screen
 
-The last recorded `first_guest_trap` in both runs belonged to a repeated launch of `/usr/libexec/lockdownd` (Darwin PID 101). Each run recorded seven launches and seven `boot exit status=5` events. For the first six launches, the raw Linux wait status was 133, which decodes to termination by `SIGTRAP`. The seventh launch had no recorded wait before the observation window ended.
+The last recorded `first_guest_trap` in both CP3-D runs belonged to a repeated launch of `/usr/libexec/lockdownd` (Darwin PID 101). Each run recorded seven launches and seven `boot exit status=5` events. For the first six launches, the raw Linux wait status was 133, which decodes to termination by `SIGTRAP`. The seventh launch had no recorded wait before the observation window ended.
 
-The signal's cause and the effect of these restarts on the interface are unknown. Other nonzero child wait statuses and IOKit property lookup errors were recorded, but the available summaries do not establish a connection to frame output or UI readiness.
+CP3-E traced the repeated failure to descriptor transfer. Linux rejected `pidfd_getfd` and reopening the socket through `/proc` failed. CP3-F verified successful transfers on v0.9. The upgrade also changed other code, so these runs cannot isolate the effect of this fix on rendering.
 
-## Next objective: CP3-E
+### CP3-H lifecycle experiments
 
-CP3-E is the next proposed investigation; it has **not** been authorized or run.
+The [test revision](https://github.com/MiiR0X/iDroidOS/commit/fc0f942905a916104cb1cf5aeb6bfd6ec91c4c5f) adds two observers and a workflow on top of CP3-G. The `ikernel` source tree is unchanged. The experiment uses one fresh Docker volume per ARM64 host, observes Linux signal and memory events, and correlates them with process identities and panel frames.
 
-Its objectives are:
+In each run, the same Settings process handled the first three opens. Returning from World Clock with a horizontal swipe restored General. The app switcher displayed both cards, but the client skipped card selection because it could not identify a safe target. After a further 150 seconds on the Home Screen, the test client deliberately sent SIGKILL to the background Settings process. Both runs then produced a new process and a rendered Settings list.
 
-1. Enable the existing `--log frames` path and determine whether SpringBoard produces frames.
-2. Check frame delivery separately from process presence and guest-code execution.
-3. Investigate input responsiveness separately; do not infer it from frame output.
-4. Capture the address and execution context of the first `SIGTRAP` in `lockdownd`, before its restart.
-5. Preserve logs and artifacts and distinguish confirmed observations from hypotheses.
+The CP3-G sender remains unknown. The CP3-H traces identify the test client and eight separate terminations of wallpaper extensions by `runningboardd` per run. Neither run showed a restart of SpringBoard, backboardd or lockdownd. H4 remains **FAIL** because `sysstatuscheck`, `prng_seedctl` and one `xpcproxy` instance returned unexplained nonzero exit codes during startup. The next diagnostic priority is a longer observation after one Home gesture without further input or a control signal.
 
-No CP3-E result should be claimed until the experiment is explicitly authorized, executed, and its artifacts reviewed.
+See the [report](https://github.com/MiiR0X/iDroidOS/blob/cp3h-lifecycle/docs/CHECKPOINT_3H_REPORT.md) for the full results, exact SHA, limits and links to both diagnostic archives. Raw traces and frames are encrypted. The repository contains no firmware.
 
 ## Reproducibility and change-control rules
 
@@ -90,6 +88,8 @@ No CP3-E result should be claimed until the experiment is explicitly authorized,
 - Do not move to Galaxy S23 device testing until there is a reliable and safe experimental environment.
 
 ## Technical notes and experiment records
+
+The CP3-H workflow and observers are on [`cp3h-lifecycle`](https://github.com/MiiR0X/iDroidOS/tree/cp3h-lifecycle). Use the tested SHA in the report to reproduce the measurements. The README on other branches summarizes these results without merging the experimental code.
 
 The CP3-D implementation is on the [`cp3d-dgram` branch](https://github.com/MiiR0X/iDroidOS/tree/cp3d-dgram).
 
