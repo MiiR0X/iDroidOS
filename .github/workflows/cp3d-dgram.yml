@@ -13,7 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cold: [1, 2]
+        # Only slot 1 failed before launchd in run 49613356224. Keep the
+        # two-run experiment available on explicit manual dispatch.
+        cold: ${{ fromJSON(github.event_name == 'push' && '[1]' || '[1,2]') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     defaults:
@@ -138,6 +140,11 @@ jobs:
             build/cp3d/stderr.log > "$dest/calls.txt" || test "$?" = 1
           python3 scripts/summarize-linux-boot.py build/cp3d || status=$?
           cp build/cp3d/events.log build/cp3d/summary.json "$dest/"
+          if [[ -n ${status:-} ]]; then
+            # Keep only exception types and numeric codes on preparation failures.
+            LC_ALL=C grep -aoE 'HTTP Error [0-9]{3}|\[Errno -?[0-9]+\]|[A-Za-z]+Error:' \
+              build/cp3d/stderr.log | sort | uniq -c > "$dest/preparation-errors.txt" || true
+          fi
           jq '{matching_launchd, stop_reason, processes:(.processes|length)}' "$dest/summary.json"
           test "${status:-0}" = 0
           test -s "$dest/calls.txt"
