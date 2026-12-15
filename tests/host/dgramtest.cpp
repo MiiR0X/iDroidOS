@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Link with the Linux ikernel objects except main.cpp. Exercise the real BSD
-// dispatcher without starting a guest. --baseline checks the pre-fix timeout.
+// dispatcher without starting a guest. --baseline checks the pre-fix wait.
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -41,6 +42,40 @@ static trap::Sys call(int n, int fd) {
   return trap::bsd(ctx, n, args);
 }
 
+// Demonstrate the original wait and release it by making actual queue space.
+// Keep the reader independent of the writer and of the socket's timeout.
+static void check_wait(int n, int fd, int rx, int queued) {
+  int ready[2];
+  assert(pipe(ready) == 0);
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    close(ready[0]);
+    assert(write(ready[1], "!", 1) == 1);
+    auto r = call(n, fd);
+    _exit(!r.err && r.v0 == 8 ? 0 : 1);
+  }
+  close(ready[1]);
+  char buf[16];
+  assert(read(ready[0], buf, 1) == 1);
+  close(ready[0]);
+  usleep(200000);
+  int status;
+  assert(waitpid(child, &status, WNOHANG) == 0);
+  char path[64], wchan[128] = "unavailable";
+  snprintf(path, sizeof path, "/proc/%d/wchan", child);
+  if (FILE* f = fopen(path, "r")) {
+    if (!fgets(wchan, sizeof wchan, f)) strcpy(wchan, "unavailable");
+    fclose(f);
+  }
+  printf("%s pending before read, wchan=%s\n", kBsd[n].name, wchan);
+  assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 1);
+  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  for (int i = 1; i < queued; ++i) assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 1);
+  assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 8 && !memcmp(buf, data, 8));
+  printf("%s released, delivered 8 bytes\n", kBsd[n].name);
+}
+
 int main(int argc, char** argv) {
   bool baseline = argc == 2 && !strcmp(argv[1], "--baseline");
   assert(argc == 1 || baseline);
@@ -58,28 +93,25 @@ int main(int argc, char** argv) {
   assert(fd >= 0 && flags >= 0 && !(flags & O_NONBLOCK));
   int size = 1 << 20;
   assert(setsockopt(tx, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
-  int queued = 0;
-  while (send(tx, "x", 1, MSG_DONTWAIT) == 1) ++queued;
-  assert(queued && errno == EAGAIN);
-  printf("queued=%d\n", queued);
-  // Only the old blocking implementation needs a send timeout to return.
-  if (baseline) {
-    timeval limit{0, 200000};
-    assert(setsockopt(tx, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) == 0);
-  }
+  char buf[16];
   for (int n : {B_sendto, B_write, B_write_nocancel, B_writev, B_writev_nocancel}) {
+    int queued = 0;
+    while (send(tx, "x", 1, MSG_DONTWAIT) == 1) ++queued;
+    assert(queued && errno == EAGAIN);
+    printf("queued=%d\n", queued);
+    if (baseline && n != B_sendto) {
+      check_wait(n, fd, rx, queued);
+      continue;
+    }
     auto start = Clock::now();
     auto r = call(n, fd);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
     printf("%s full errno=%d us=%lld\n", kBsd[n].name, r.err, static_cast<long long>(us));
-    bool blocked = baseline && n != B_sendto;
-    assert(r.err == (blocked ? darwin::EAGAIN_ : 55 /* Darwin ENOBUFS */));
-    if (blocked) assert(us >= 150000);
+    assert(r.err == 55 /* Darwin ENOBUFS */);
     assert(fcntl(tx, F_GETFL) == flags);
+    for (int i = 0; i < queued; ++i) assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 1);
+    assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) < 0 && errno == EAGAIN);
   }
-  char buf[16];
-  for (int i = 0; i < queued; ++i) assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 1);
-  assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) < 0 && errno == EAGAIN);
   for (int n : {B_write, B_write_nocancel, B_writev, B_writev_nocancel}) {
     auto r = call(n, fd);
     assert(!r.err && r.v0 == 8);

@@ -52,12 +52,13 @@ jobs:
           done
           sha256sum kernel/bsd.cpp kernel/bsd_net.cpp tests/host/dgramtest.cpp
       - name: Compare original and patched BSD calls on full local datagram queues
+        timeout-minutes: 8
         run: |
           set -u
           docker build --target ikernel-builder -t cp3d-builder .
           for f in bsd.cpp bsd_net.cpp; do git show "$BASE:kernel/$f" > "build/cp3d/$f"; done
           cp tests/host/dgramtest.cpp build/cp3d/
-          docker run --rm --network none -v "$PWD/build/cp3d:/src/tests/host:ro" cp3d-builder bash -euc '
+          docker run --rm --init --network none -v "$PWD/build/cp3d:/src/tests/host:ro" cp3d-builder bash -euc '
             cd /build/CMakeFiles/ikernel.dir/kernel
             sha256sum /build/ikernel
             objects=()
@@ -69,10 +70,10 @@ jobs:
                  -I/src/kernel -UNDEBUG)
             echo "baseline"
             "${cxx[@]}" /src/tests/host/dgramtest.cpp /src/tests/host/bsd.cpp /src/tests/host/bsd_net.cpp "${objects[@]}" -o /tmp/baseline
-            /tmp/baseline --baseline
+            timeout -k 2 15 /tmp/baseline --baseline
             echo "patched"
             "${cxx[@]}" /src/tests/host/dgramtest.cpp bsd.cpp.o bsd_net.cpp.o "${objects[@]}" -o /tmp/patched
-            /tmp/patched
+            timeout -k 2 15 /tmp/patched
           ' | tee "$RUNNER_TEMP/evidence/socket-test.txt"
       - name: Build and verify one fresh ARM64 container
         run: |
@@ -87,6 +88,7 @@ jobs:
           docker cp "$cid:/usr/local/bin/ikernel" build/cp3d/ikernel
           test "$(sha256sum build/cp3d/ikernel | cut -d' ' -f1)" = "$(awk 'NR==1 {print $1}' "$RUNNER_TEMP/evidence/socket-test.txt")"
       - name: Observe one cold boot and mark the stop boundary
+        id: cold
         run: |
           set -u
           dest="$RUNNER_TEMP/evidence"
@@ -120,7 +122,7 @@ jobs:
           docker inspect -f '{{json .State}}' "$cid" > "$dest/state.json"
           docker logs --timestamps "$cid" > build/cp3d/stdout.log 2> build/cp3d/stderr.log
       - name: Retain structured events and numeric trap lines only
-        if: always()
+        if: always() && steps.cold.outcome == 'success'
         run: |
           dest="$RUNNER_TEMP/evidence"
           cp "$dest/state.json" "$dest/stop-reason" build/cp3d/
