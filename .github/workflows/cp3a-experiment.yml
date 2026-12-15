@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CP3-A cold boots
+on:
+  push:
+    branches: [cp3a-experiment]
+    paths: ['.github/workflows/cp3a-experiment.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 65
+    env:
+      BASE: f8ecb5973dad928038721b3396898c1793b417fd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE }}
+          path: project-base
+          persist-credentials: false
+      - name: Check revisions, architecture, Docker and tools
+        run: |
+          mkdir "$RUNNER_TEMP/cp3a-result"
+          exec > >(tee "$RUNNER_TEMP/cp3a-result/platform.txt") 2>&1
+          echo "slot=${{ matrix.cold }} runner=$RUNNER_NAME arch=$RUNNER_ARCH"
+          cat /proc/sys/kernel/random/boot_id
+          git log -1 --format='delivery=%H'
+          printf 'ref=%s branch=%s\n' "$GITHUB_REF" "$(git branch --show-current)"
+          test "$GITHUB_REF_TYPE" = branch
+          test "$(git branch --show-current)" = "$GITHUB_REF_NAME"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git -C project-base log -1 --format='project=%H (pinned detached checkout)'
+          test "$(git -C project-base rev-parse HEAD)" = "$BASE"
+          uname -sm
+          test "$(uname -sm)" = 'Linux aarch64'
+          python3 --version
+          bash --version
+          date --version
+          date --version | grep 'GNU coreutils'
+          docker version --format 'server={{.Server.Version}}'
+          docker info --format 'os={{.OSType}} arch={{.Architecture}} root={{.DockerRootDir}}'
+          test "$(docker info --format '{{.OSType}}')" = linux
+          case "$(docker info --format '{{.Architecture}}')" in arm64|aarch64) ;; *) exit 1 ;; esac
+          endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          case "${DOCKER_HOST:-$endpoint}" in unix://*) ;; *) echo 'Local Docker required'; exit 1 ;; esac
+          for dir in project-base "$RUNNER_TEMP"; do
+            probe=$(mktemp "$dir/.cp3a-write.XXXXXXXX")
+            printf 'cp3a\n' > "$probe"
+            test "$(cat "$probe")" = cp3a
+            rm -- "$probe"
+          done
+      - name: Verify the two reviewed payloads without executing either
+        run: |
+          python3 - <<'PY' | tee "$RUNNER_TEMP/cp3a-result/payloads.txt"
+          import ast, hashlib, pathlib, re, subprocess
+          path = "docs/CHECKPOINT_3A_READONLY_DIAGNOSTICS.md"
+          report = subprocess.check_output(["git", "show", "HEAD:" + path]).decode()
+          for lang, expected in {
+              "bash": "d570449329bc60c0416154bed88296cceb2e5d81e8038c6a71b2c6c7b79bd3f0",
+              "python": "424bfd863f6eb2c8c9f78a9348f29fdeee472ce35f4379a86af233cbc9544576",
+          }.items():
+              blocks = re.findall(r"^\x60{3}" + lang + r"\n(.*?)^\x60{3}$", report, re.M | re.S)
+              if len(blocks) != 1:
+                  raise SystemExit("Missing or ambiguous block: " + lang)
+              payload = blocks[0].encode()
+              # Verify the reviewed one-run variant in memory without editing the checkout.
+              if lang == "bash" and payload.endswith(b"cold 1\ncold 2\n"):
+                  guard = b"""[[ $# == 1 && ( $1 == 1 || $1 == 2 ) ]] || { echo 'Specify one cold run: 1 or 2' >&2; exit 2; }\n"""
+                  payload = payload.replace(b"umask 077\n", b"umask 077\n" + guard, 1)
+                  payload = payload.removesuffix(b"cold 1\ncold 2\n") + b'cold "$1"\n'
+              digest = hashlib.sha256(payload).hexdigest()
+              print(lang, digest, flush=True)
+              if digest != expected:
+                  raise SystemExit("Unreviewed payload: " + lang)
+              if lang == "bash":
+                  pathlib.Path("run-once.sh").write_bytes(payload)
+                  subprocess.run(["bash", "-n"], input=payload, check=True)
+              else:
+                  ast.parse(payload)
+          PY
+        shell: bash
+      - name: Budget by filesystem
+        shell: bash
+        run: |
+          export CP3A_DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
+          test -n "$CP3A_DOCKER_ROOT"
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          GiB = 1 << 30
+          volumes = {}
+          for label, path, budget in [
+              # One retained cold volume per runner. Keep full CP3-A logging reserves.
+              ("docker", os.environ["CP3A_DOCKER_ROOT"], 12 + 40 + 8),
+              ("runner-root", "/", 0),
+              ("workspace", os.path.abspath("project-base"), 8),
+              ("artifact-temp", os.environ["RUNNER_TEMP"], 8),
+          ]:
+              # Only read stat/df under Docker's potentially root-only directory.
+              prefix = ["sudo", "-n"] if label == "docker" else []
+              def output(*args):
+                  return subprocess.check_output(prefix + list(args), text=True).strip()
+              device = output("stat", "-Lc", "%d", "--", path)
+              free = int(output("df", "-B1", "--output=avail", "--", path).splitlines()[-1])
+              fs = volumes.setdefault(device, {"paths": {}, "free_bytes": free, "required_GiB": 4})
+              fs["paths"][label] = {"path": path, "budget_GiB": budget}
+              fs["free_bytes"] = min(free, fs["free_bytes"])
+              fs["required_GiB"] += budget
+          for fs in volumes.values():
+              fs["pass"] = fs["free_bytes"] >= fs["required_GiB"] * GiB
+          report = json.dumps(volumes, indent=2)
+          print(report)
+          (pathlib.Path(os.environ["RUNNER_TEMP"]) / "cp3a-result/space.json").write_text(report)
+          if sum(fs["free_bytes"] for fs in volumes.values()) < 80 * GiB or not all(fs["pass"] for fs in volumes.values()):
+              raise SystemExit("Insufficient free space for the planning budget")
+          PY
+      - uses: actions/upload-artifact@v4
+        id: upload
+        if: always()
+        with:
+          name: cp3a-experiment-${{ matrix.cold }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cp3a-result/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/download-artifact@v4
+        if: always() && steps.upload.outcome == 'success'
+        with:
+          name: cp3a-experiment-${{ matrix.cold }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cp3a-readback/
+      - name: Verify artifact readback
+        if: always() && steps.upload.outcome == 'success'
+        run: |
+          for f in platform.txt payloads.txt space.json; do
+            test -s "$RUNNER_TEMP/cp3a-result/$f"
+            cmp "$RUNNER_TEMP/cp3a-result/$f" "$RUNNER_TEMP/cp3a-readback/$f"
+          done
+      - name: Run one verified cold boot
+        if: success() && github.run_attempt == 1
+        run: |
+          cp docs/CHECKPOINT_3A_READONLY_DIAGNOSTICS.md project-base/docs/
+          cd project-base
+          bash ../run-once.sh ${{ matrix.cold }}
+      - name: Encrypt diagnostics
+        if: always()
+        shell: bash
+        run: |
+          echo 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUQvekNDQW1lZ0F3SUJBZ0lVZHh4aVdHQmZrQTFUdThXa29qeEh3Vk5lWDhBd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0R6RU5NQXNHQTFVRUF3d0VRMUF6UVRBZUZ3MHlOakV5TVRNeU1EQTNORGhhRncweU56RXlNVE15TURBMwpORGhhTUE4eERUQUxCZ05WQkFNTUJFTlFNMEV3Z2dHaU1BMEdDU3FHU0liM0RRRUJBUVVBQTRJQmp3QXdnZ0dLCkFvSUJnUUMwY0ZqZTNVSEJZR0NrVHpZS28vUHJ1dm1IZ1VJVUZqT1RYdHlMUkVEUlIvVzRFekZlU1BPcVlpQlEKWlZWMnQ5QlZtR1M1ZkxsdUQyeHowNVhmZUxjZnNya0gxTkNxNXhxSTB3QjBwZTlPMjNmaEhaMkhMbm55QTJDcQpsZGZxYzU0OHR2Y1NWZ1lBRjVrK3EwZEF3UnFzUmY0ZVRscG1hOUdCUjZPV2lFRmN4dTBvUU5TT1NNRWdPdEMwCklHQ2JxZWc3UjFCYmtIQnprcGs1TlhTaERZSG5OWGlRNkhXUmNxNWN4SlRLd3RUUEpEdlZuNGNUbjhrckJGbloKcW81M3lHQTVDUG5ReS9UZWVvT3RCWDU0MXJOSVNGb01SMGx4c0IwTGxvY1hkUkFiT0FSV3FwZHBLWHhXcjFCdwppMDRCdkRocFpGODdpcnQrREZ6Zi9GUVBQZ2tJRVUweHRMaUlEVjZkNVpLYzNhSWhMTnZvenBZUGs3MDB4S0ZOCnZPZ2ptN0dQZU15UmZid0NKaEZydU44TDJGblVnenN4ZmNpQ3VFYjU4ZW55WW93Ni9uZmNEanUxRUFYZ0J2SHUKd3IzMnE0M3F4WHhuWkNxbGE1OEMxaDZKaW1tRjRvaDZycXMvdjBlQ0ZEMWRNSkhqNUlzVGtYZ1lFaUhlbVlJQwpDTS9COGRrQ0F3RUFBYU5UTUZFd0hRWURWUjBPQkJZRUZBcDF4dEFlRTk1c2UyUk80OHlpS3kvNUdXM3FNQjhHCkExVWRJd1FZTUJhQUZBcDF4dEFlRTk1c2UyUk80OHlpS3kvNUdXM3FNQThHQTFVZEV3RUIvd1FGTUFNQkFmOHcKRFFZSktvWklodmNOQVFFTEJRQURnZ0dCQUNyK2xFdjhCZ3dQaTg4YWZERzlyZ2MvWlYwOUFnR05IeWVQUS9ITwo2YVFUNnh6dVcvWmEwWjU0UGpkcWxRZHlvQVdBTzlUVEQ4TlZBUzBMUHVTR0NvUS9vTlo4d2NDYWM5cFF2VzIyCjVJL1NuYXcyMmZ5KzhlVi9kYTBrT3Z0Y2dRVUZlanhFa01XOFhUUW1WVjNhWEZJdVdKN1I2TitOcFphUGlWWUwKa1d3bktEeElGelJVZjRsL3VsUnprcnhBSDNlK0dtaStza3dHZkxLQ0RvbFNBcDZuQmpja2pGTnd6WGRDWGcrYwpjNWFuaFdQQTB6R29wUURoNDdDaG1DZlNTcVhmZlpMY2tpS1ozUGFVMDBPUUVybDArWFBqKzBxK05ycXBWcmJhCndWWDBzb1ppdjVJYUFlSzhhNTg3L1h5akttZCsvQkxDVkFUYVp6Q2pKYUovbTRXQ1VVaDVJa01mNGQvdUR5YnQKZ2pxdHlRb3Q2T2JxeFRnaHNBR3h3NTlHRHJBMjdVekxlRkg2N212ZmkzMTFhS1FLd21Vc0ZrVzRKMENLYm5GOQoxTW9vWGFhV1diZGV3WmxNQnhsNzNmZkY1K05RMWhBdWhodW5lWWJXekVBelRMYTJBOG5WUTNNN0FWUlhMaE5UCjk1ejF2NlZKdlBGK2FmTXZUSTY3Unc2ZjRRPT0KLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=' | base64 -d > "$RUNNER_TEMP/cert"
+          tar -cz -C project-base/build/cp3a . | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -out "$RUNNER_TEMP/trace.cms" "$RUNNER_TEMP/cert"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trace-${{ matrix.cold }}
+          path: ${{ runner.temp }}/trace.cms
+          if-no-files-found: error
+          retention-days: 7
