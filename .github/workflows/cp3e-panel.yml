@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CP3-E panel and lockdownd
+on:
+  workflow_dispatch:
+  push:
+    branches: [cp3e-panel]
+    paths: ['.github/workflows/cp3e-panel.yml']
+permissions:
+  contents: read
+jobs:
+  boot:
+    if: github.ref == 'refs/heads/cp3e-panel' && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: 991d5346260a82a8d3bb6644437673a542106449
+      SLOT: ${{ matrix.cold }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check CP3-D source, native Docker and disk space
+        run: |
+          set -u
+          mkdir -p build/cp3e "$RUNNER_TEMP/public" "$RUNNER_TEMP/private"
+          exec > >(tee "$RUNNER_TEMP/public/platform.txt") 2>&1
+          echo "slot=$SLOT sha=$GITHUB_SHA base=$BASE"
+          cat /proc/sys/kernel/random/boot_id
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code "$BASE" HEAD -- Dockerfile docker tools CMakeLists.txt kernel scripts/summarize-linux-boot.py
+          git rev-parse HEAD:kernel
+          uname -srm
+          test "$(uname -sm)" = 'Linux aarch64'
+          docker info --format 'os={{.OSType}} arch={{.Architecture}} root={{.DockerRootDir}}'
+          test "$(docker info --format '{{.OSType}}')" = linux
+          case $(docker info --format '{{.Architecture}}') in arm64|aarch64) ;; *) exit 1 ;; esac
+          endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          [[ ${DOCKER_HOST:-$endpoint} == unix://* ]]
+          root=$(docker info --format '{{.DockerRootDir}}')
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$root"; do
+            sudo -n df -B1 --output=source,avail,target -- "$dir"
+            free=$(sudo -n df -B1 --output=avail -- "$dir" | tail -1)
+            (( free >= 80 * 1024**3 ))
+          done
+          # Only read the existing public recipient, never run CP3-A.
+          python3 - <<'PY'
+          import base64, os, re, subprocess
+          from pathlib import Path
+          ref = "d8eb6d1ba869226b8237d4a76b01c0a8691da0ad:.github/workflows/cp3a-experiment.yml"
+          text = subprocess.check_output(["git", "show", ref]).decode()
+          data, = re.findall(r"echo '([A-Za-z0-9+/=]+)' \| base64 -d", text)
+          Path(os.environ["RUNNER_TEMP"], "recipient.pem").write_bytes(base64.b64decode(data, validate=True))
+          PY
+          cert="$RUNNER_TEMP/recipient.pem"
+          digest=$(openssl x509 -in "$cert" -outform DER | sha256sum | cut -d' ' -f1)
+          test "$digest" = b68a4143d82f35ee490ec93a2019c68e4da484007a1283eac945a146d885f1d6
+          echo cp3e | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -out /dev/null "$cert"
+      - name: Build unchanged ikernel and create one isolated container
+        run: |
+          docker build -t cp3e .
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' cp3e)" = linux/arm64
+          cid=$(docker create --security-opt seccomp=unconfined --log-driver=json-file \
+            -e IDROID_WEB_PORT=0 -e IDROID_PANEL_BIND=127.0.0.1 -e IDROID_BOOT_DIAGNOSTICS=1 cp3e \
+            --log boot,missing,load,frames,enter,trap,caller,path --only lockdownd \
+            --guest-env OS_ACTIVITY_DT_MODE=1 /sbin/launchd)
+          echo "$cid" > build/cp3e/cid
+          docker inspect -f '{{.Id}} {{range .Mounts}}{{.Destination}} {{.Name}}{{end}}' "$cid" \
+            > "$RUNNER_TEMP/public/container.txt"
+          docker cp "$cid:/usr/local/bin/ikernel" build/cp3e/ikernel
+          sha256sum build/cp3e/ikernel | tee "$RUNNER_TEMP/public/ikernel.sha256"
+      - name: Observe one cold boot without sending panel input
+        id: cold
+        run: |
+          set -u
+          umask 077
+          pub="$RUNNER_TEMP/public"
+          dest="$RUNNER_TEMP/private"
+          cid=$(cat build/cp3e/cid)
+          trace="/sys/kernel/tracing/instances/cp3e-$GITHUB_RUN_ID-$SLOT"
+          instance=0
+          finish_trace() {
+            if (( instance )); then
+              echo 0 | sudo -n tee "$trace/tracing_on" >/dev/null || true
+              sudo -n cat "$trace/trace" > "$dest/host.trace" || true
+              sudo -n rmdir "$trace" || true
+              instance=0
+            fi
+          }
+          trap 'finish_trace; docker stop -t 10 "$cid" >/dev/null || true' EXIT
+          docker start "$cid" >/dev/null
+          # Optional, private tracefs instance. Follow only the container's existing
+          # threads and their descendants, and only the four pidfd tracepoints.
+          configure_trace() {
+            local pids
+            sudo -n mkdir "$trace" || return 1
+            instance=1
+            echo 0 | sudo -n tee "$trace/tracing_on" >/dev/null || return 1
+            pids=$(docker top "$cid" -eo pid | awk 'NR > 1 && $1 ~ /^[1-9][0-9]*$/ {print $1}') || return 1
+            test -n "$pids" || return 1
+            echo "$pids" | sudo -n tee "$trace/set_event_pid" >/dev/null || return 1
+            echo 1 | sudo -n tee "$trace/options/event-fork" >/dev/null || return 1
+            for event in sys_{enter,exit}_pidfd_{open,getfd}; do
+              echo 1 | sudo -n tee "$trace/events/syscalls/$event/enable" >/dev/null || return 1
+            done
+            echo 1 | sudo -n tee "$trace/tracing_on" >/dev/null || return 1
+          }
+          if configure_trace; then echo "pidfd trace enabled"; else finish_trace; echo "pidfd trace unavailable"; fi
+          docker logs -f --timestamps "$cid" 2>&1 | LC_ALL=C grep -a --line-buffered -E \
+            ' boot first_guest_trap pid=1 |ikernel: guest .*lockdownd pid |  frame +[0-9]+ |fileport_makefd: pid |\[[0-9]+\] (> fileport_makefd\(|  from )' > build/cp3e/markers &
+          watcher=$!
+          deadline=$((SECONDS + 1800))
+          window=0
+          observed=0
+          reason=container_exit
+          while [[ $(docker inspect -f '{{.State.Running}}' "$cid") == true ]]; do
+            if (( window == 0 )) && grep -q ' boot first_guest_trap pid=1 ' build/cp3e/markers; then
+              window=$((SECONDS + 360))
+              echo 'launchd trapped, observing for six minutes'
+              docker exec -i "$cid" python3 -Bu - panel < scripts/cp3e-observe.py \
+                > "$dest/panel.jsonl" 2> "$dest/panel-errors.txt" &
+              client=$!
+            fi
+            date -u +%FT%T.%NZ >> "$pub/processes.log"
+            docker top "$cid" -eo pid,ppid,stat,comm >> "$pub/processes.log" || break
+            if (( window && !observed && SECONDS >= window-100 )); then
+              observed=1
+              query=$(python3 - <<'PY'
+          import re, json
+          s = open('build/cp3e/markers',errors='replace').read()
+          pairs = sorted(set((int(p),int(f)) for p,f in re.findall(r'fileport_makefd: pid (\d+) fd (\d+)',s)))
+          addresses, pending, last = set(), set(), {}
+          for line in s.splitlines():
+              call = re.search(r'\[(\d+)\] (> fileport_makefd\(|  from )', line)
+              if call:
+                  tid = call[1]
+                  if call[2].startswith('>'):
+                      pending.add(tid)
+                  else:
+                      last[tid] = {int(x,16) for x in re.findall(r'0x[0-9a-f]+',line)}
+                      if tid in pending:
+                          addresses.update(last[tid])
+                          pending.remove(tid)
+              else:
+                  addresses.update(int(x,16) for x in re.findall(r'(?: pc | lr |  frame +\d+ )(0x[0-9a-f]+)',line))
+                  if 'lockdownd pid ' in line:
+                      for stack in last.values():
+                          addresses.update(stack)
+                      last.clear()
+          addresses = sorted(addresses)
+          print(json.dumps(dict(pairs=pairs[:64],addresses=addresses[:128])))
+          PY
+              )
+              timeout 45 docker exec -i "$cid" python3 -Bu - inspect "$query" < scripts/cp3e-observe.py \
+                > "$dest/inspect.jsonl" 2> "$dest/inspect-errors.txt" || echo 'partial inspection'
+              docker exec "$cid" cat /proc/net/tcp /proc/net/tcp6 > "$dest/listeners.txt" || true
+            fi
+            if (( SECONDS >= deadline )); then reason=time_limit; break; fi
+            if (( window > 0 && SECONDS >= window )); then reason=guest_window; break; fi
+            sleep 10
+          done
+          finish_trace
+          if [[ $(docker inspect -f '{{.State.Running}}' "$cid") == true ]]; then
+            [[ "$reason" != container_exit ]] || reason=collector_error
+            date -u +%FT%T.%NZ > "$pub/stop-request.utc"
+            docker stop -t 10 "$cid" >/dev/null
+          fi
+          trap - EXIT
+          wait "$watcher" || echo 'no marker' > "$pub/watcher-error"
+          if (( window )); then
+            wait "$client" || echo 'panel client interrupted'
+            for t in 000 025 100 220 330; do
+              docker cp "$cid:/tmp/cp3e-panel/sample-$t.png" "$dest/sample-$t.png" || true
+            done
+          fi
+          echo "$reason" > "$pub/stop-reason"
+          docker inspect -f '{{json .State}}' "$cid" > "$pub/state.json"
+          docker logs --timestamps "$cid" > build/cp3e/stdout.log 2> build/cp3e/stderr.log
+      - name: Separate numeric summaries from sensitive diagnostics
+        if: always() && steps.cold.outcome == 'success'
+        run: |
+          pub="$RUNNER_TEMP/public"
+          dest="$RUNNER_TEMP/private"
+          cp "$pub/state.json" "$pub/stop-reason" build/cp3e/
+          python3 scripts/summarize-linux-boot.py build/cp3e || status=$?
+          cp build/cp3e/events.log build/cp3e/summary.json "$pub/"
+          LC_ALL=C grep -aE '^[-:.0-9TZ]+ frames: [0-9]+ swaps in ' build/cp3e/stderr.log > "$pub/swaps.log" || true
+          LC_ALL=C grep -aE '^[-:.0-9TZ]+ (\[[0-9]+\] |  |ikernel: |fileport_makefd: |open |path |framebuffer: |boot (bsd_error .*syscall=fileport_|exit |wait |exec |spawn |first_guest_trap ))' \
+            build/cp3e/stderr.log > "$dest/trace.log" || true
+          if [[ -s "$dest/panel.jsonl" ]]; then
+            jq -s '{frames:([.[]|select(.kind=="frame")]|length), unique:([.[]|select(.kind=="frame")|.sha256]|unique|length),
+              samples:[.[]|select(.kind=="sample" or .kind=="power" or .kind=="end")]}' \
+              "$dest/panel.jsonl" > "$pub/panel-summary.json"
+          fi
+          if [[ -n ${status:-} ]]; then
+            LC_ALL=C grep -aoE 'HTTP Error [0-9]{3}|\[Errno -?[0-9]+\]|[A-Za-z]+Error:' \
+              build/cp3e/stderr.log | sort | uniq -c > "$pub/preparation-errors.txt" || true
+          fi
+          test "${status:-0}" = 0
+          test "$(cat "$pub/stop-reason")" = guest_window
+      - name: Encrypt trace and samples for local inspection
+        if: always() && steps.cold.outcome == 'success'
+        run: |
+          tar -cz -C "$RUNNER_TEMP/private" . | openssl cms -encrypt -binary -stream -aes-256-cbc \
+            -outform DER -out "$RUNNER_TEMP/cp3e.cms" "$RUNNER_TEMP/recipient.pem"
+          mv "$RUNNER_TEMP/cp3e.cms" "$RUNNER_TEMP/public/"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cp3e-cold-${{ matrix.cold }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/public/
+          if-no-files-found: error
+          retention-days: 7
