@@ -33,7 +33,8 @@ using Clock = std::chrono::steady_clock;
 static char data[] = "12345678";
 
 static trap::Sys call(int n, int fd) {
-  trap::Ctx ctx{};
+  ucontext_t uc{};
+  trap::Ctx ctx{&uc, nullptr};
   iovec vec[] = {{data, 3}, {data + 3, 5}};
   bool vector = n == B_writev || n == B_writev_nocancel;
   uint64_t args[9] = {static_cast<uint64_t>(fd), vector ? reinterpret_cast<uint64_t>(vec)
@@ -53,6 +54,7 @@ static void check_wait(int n, int fd, int rx, int queued) {
     close(ready[0]);
     assert(write(ready[1], "!", 1) == 1);
     auto r = call(n, fd);
+    printf("child %s errno=%d bytes=%llu\n", kBsd[n].name, r.err, static_cast<unsigned long long>(r.v0));
     _exit(!r.err && r.v0 == 8 ? 0 : 1);
   }
   close(ready[1]);
@@ -60,8 +62,10 @@ static void check_wait(int n, int fd, int rx, int queued) {
   assert(read(ready[0], buf, 1) == 1);
   close(ready[0]);
   usleep(200000);
-  int status;
-  assert(waitpid(child, &status, WNOHANG) == 0);
+  int status = 0;
+  int waited = waitpid(child, &status, WNOHANG);
+  printf("before read: waitpid=%d status=%d\n", waited, status);
+  assert(waited == 0);
   char path[64], wchan[128] = "unavailable";
   snprintf(path, sizeof path, "/proc/%d/wchan", child);
   if (FILE* f = fopen(path, "r")) {
@@ -70,7 +74,10 @@ static void check_wait(int n, int fd, int rx, int queued) {
   }
   printf("%s pending before read, wchan=%s\n", kBsd[n].name, wchan);
   assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 1);
-  assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  waited = waitpid(child, &status, 0);
+  printf("after read: waitpid=%d status=%d signal=%d\n", waited, status,
+         WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+  assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   for (int i = 1; i < queued; ++i) assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 1);
   assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 8 && !memcmp(buf, data, 8));
   printf("%s released, delivered 8 bytes\n", kBsd[n].name);
@@ -89,16 +96,19 @@ int main(int argc, char** argv) {
   socklen_t len = sizeof addr;
   assert(bind(rx, sa, offsetof(sockaddr_un, sun_path)) == 0);
   assert(getsockname(rx, sa, &len) == 0 && connect(tx, sa, len) == 0);
+  // Fill the receiver independently of the sender under test.
+  int filler = socket(AF_UNIX, SOCK_DGRAM, 0);
+  assert(filler >= 0 && connect(filler, sa, len) == 0);
   int fd = dup(tx), flags = fcntl(tx, F_GETFL);
   assert(fd >= 0 && flags >= 0 && !(flags & O_NONBLOCK));
   int size = 1 << 20;
-  assert(setsockopt(tx, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
+  assert(setsockopt(filler, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
   char buf[16];
   for (int n : {B_sendto, B_write, B_write_nocancel, B_writev, B_writev_nocancel}) {
     int queued = 0;
-    while (send(tx, "x", 1, MSG_DONTWAIT) == 1) ++queued;
+    while (send(filler, "x", 1, MSG_DONTWAIT) == 1) ++queued;
     assert(queued && errno == EAGAIN);
-    printf("queued=%d\n", queued);
+    printf("%s queued=%d\n", kBsd[n].name, queued);
     if (baseline && n != B_sendto) {
       check_wait(n, fd, rx, queued);
       continue;
@@ -118,6 +128,7 @@ int main(int argc, char** argv) {
     assert(recv(rx, buf, sizeof buf, MSG_DONTWAIT) == 8 && !memcmp(buf, data, 8));
   }
   close(fd);
+  close(filler);
   close(tx);
   close(rx);
   int file = memfd_create("dgramtest", MFD_CLOEXEC);
