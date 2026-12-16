@@ -4,7 +4,7 @@
 
 Initial target device: **Samsung Galaxy S23** (Snapdragon 8 Gen 2, Adreno 740, 8 GB RAM).
 
-> **ARM64 Linux research update · 16 December 2026.** Both CP3-I cold boots completed nearly 18 minutes of interaction and idle checks. Selecting the Settings card and navigating back worked twice. On one host, `runningboardd` terminated Settings after a background assertion timed out. Settings reopened with a new PID. [CP3-I report](docs/CHECKPOINT_3I_REPORT.md). Galaxy S23 installation and dual boot remain untested.
+> **ARM64 Linux research update · 16 December 2026.** Both CP3-J hosts opened Settings three times. On one host, RunningBoard terminated the first Settings process while search indexing continued past expiration. Both hosts recorded indexing failures. Neither reproduced the earlier wallpaper exception. [CP3-J evidence and limitations](docs/CHECKPOINT_3J_REPORT.md). Galaxy S23 installation and dual boot remain untested.
 
 See the [current repository status](docs/REPOSITORY_STATUS.md) for the verified state, evidence, and remaining diagnostic work.
 
@@ -43,6 +43,7 @@ The rows below describe the linked experiments. Each result applies to its teste
 | [CP3-G](https://github.com/MiiR0X/iDroidOS/actions/runs/49629979112) | Settings opened and returned to Home in both runs. In the second, the background app later received SIGKILL. |
 | [CP3-H](https://github.com/MiiR0X/iDroidOS/actions/runs/49639881263) | **Partial.** Both runs preserved the General page across app switches. The earlier spontaneous SIGKILL did not recur. Three early exits remain unexplained. |
 | [CP3-I](https://github.com/MiiR0X/iDroidOS/actions/runs/49794844336) | **Partial.** Both hosts completed the switcher and memory tests. One spontaneous Settings termination was traced to RunningBoard. |
+| [CP3-J](https://github.com/MiiR0X/iDroidOS/actions/runs/49801276273) | **Partial.** Identified the overdue Settings task and the wallpaper metadata path in the earlier crashes. The cause of the missing metadata remains open. |
 | Galaxy S23 device validation | Not yet performed. |
 
 ### CP3-D: resolving the `tzinit` wait
