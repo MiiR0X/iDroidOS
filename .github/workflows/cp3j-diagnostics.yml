@@ -1,0 +1,193 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CP3-J background assertions and poster metadata
+on:
+  workflow_dispatch:
+  push:
+    branches: [cp3j-diagnostics]
+    paths: ['.github/workflows/cp3j-diagnostics.yml']
+permissions:
+  contents: read
+jobs:
+  boot:
+    if: github.ref == 'refs/heads/cp3j-diagnostics' && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        cold: [1, 2]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: 57d08fd62505d8afbaf7568a0c99f2be9b11701f
+      SLOT: ${{ matrix.cold }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check CP3-I baseline, native Docker and disk space
+        run: |
+          set -u
+          mkdir -p build/cp3j "$RUNNER_TEMP/public" "$RUNNER_TEMP/private"
+          exec > >(tee "$RUNNER_TEMP/public/platform.txt") 2>&1
+          echo "slot=$SLOT sha=$GITHUB_SHA base=$BASE"
+          cat /proc/sys/kernel/random/boot_id
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code "$BASE" HEAD -- Dockerfile docker tools CMakeLists.txt kernel scripts/summarize-linux-boot.py scripts/cp3g-touch.py scripts/cp3h-panel.py scripts/cp3h-host.py scripts/cp3i-host.py
+          test "$(git rev-parse "$BASE^{tree}")" = 4dce1bec7250d56b80b11aee83e2f24e48c856d4
+          git rev-parse HEAD:kernel
+          test "$(git rev-parse HEAD:kernel)" = ab113215bac48100fa8a27d39c7030410e24d480
+          cat /proc/sys/kernel/yama/ptrace_scope || true
+          sha256sum scripts/cp3i-host.py scripts/cp3j-panel.py scripts/cp3g-touch.py scripts/cp3h-panel.py scripts/cp3h-host.py
+          uname -srm
+          test "$(uname -sm)" = 'Linux aarch64'
+          docker info --format 'os={{.OSType}} arch={{.Architecture}} root={{.DockerRootDir}}'
+          test "$(docker info --format '{{.OSType}}')" = linux
+          case $(docker info --format '{{.Architecture}}') in arm64|aarch64) ;; *) exit 1 ;; esac
+          endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+          [[ ${DOCKER_HOST:-$endpoint} == unix://* ]]
+          root=$(docker info --format '{{.DockerRootDir}}')
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$root"; do
+            sudo -n df -B1 --output=source,avail,target -- "$dir"
+            free=$(sudo -n df -B1 --output=avail -- "$dir" | tail -1)
+            (( free >= 80 * 1024**3 ))
+          done
+          # Only read the existing public recipient, never run CP3-A.
+          python3 - <<'PY'
+          import base64, os, re, subprocess
+          from pathlib import Path
+          ref = "d8eb6d1ba869226b8237d4a76b01c0a8691da0ad:.github/workflows/cp3a-experiment.yml"
+          text = subprocess.check_output(["git", "show", ref]).decode()
+          data, = re.findall(r"echo '([A-Za-z0-9+/=]+)' \| base64 -d", text)
+          Path(os.environ["RUNNER_TEMP"], "recipient.pem").write_bytes(base64.b64decode(data, validate=True))
+          PY
+          cert="$RUNNER_TEMP/recipient.pem"
+          digest=$(openssl x509 -in "$cert" -outform DER | sha256sum | cut -d' ' -f1)
+          test "$digest" = b68a4143d82f35ee490ec93a2019c68e4da484007a1283eac945a146d885f1d6
+          echo cp3j | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER -out /dev/null "$cert"
+      - name: Build unchanged ikernel and create one isolated container
+        run: |
+          docker build -t cp3j .
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' cp3j)" = linux/arm64
+          cid=$(docker create --security-opt seccomp=unconfined --log-driver=json-file \
+            -e IDROID_WEB_PORT=0 -e IDROID_PANEL_BIND=127.0.0.1 -e IDROID_BOOT_DIAGNOSTICS=1 cp3j \
+            --log boot,missing,load,frames,enter,trap,caller,path --only Preferences,runningboardd,CollectionsPoster \
+            --guest-env OS_ACTIVITY_DT_MODE=1 /sbin/launchd)
+          echo "$cid" > build/cp3j/cid
+          docker inspect -f '{{.Id}} {{range .Mounts}}{{.Destination}} {{.Name}}{{end}}' "$cid" \
+            > "$RUNNER_TEMP/public/container.txt"
+          docker cp "$cid:/usr/local/bin/ikernel" build/cp3j/ikernel
+          sha256sum build/cp3j/ikernel | tee "$RUNNER_TEMP/public/ikernel.sha256"
+          for file in cp3g-touch.py cp3h-panel.py cp3j-panel.py; do
+            docker cp "scripts/$file" "$cid:/tmp/$file"
+          done
+      - name: Observe one cold boot and exercise app lifecycle
+        id: cold
+        run: |
+          set -u
+          umask 077
+          pub="$RUNNER_TEMP/public"
+          dest="$RUNNER_TEMP/private"
+          cid=$(cat build/cp3j/cid)
+          donefile="$RUNNER_TEMP/finish-cp3j"
+          trap 'touch "$donefile"; docker stop -t 10 "$cid" >/dev/null || true' EXIT
+          epoch=$(date +%s)
+          docker start "$cid" >/dev/null
+          init=$(docker inspect -f '{{.State.Pid}}' "$cid")
+          sudo -n python3 -IBu scripts/cp3i-host.py "$init" "$donefile" \
+            > "$dest/host.jsonl" 2> "$dest/host-errors.txt" &
+          monitor=$!
+          docker logs -f --timestamps "$cid" 2>&1 | LC_ALL=C grep -a --line-buffered -E \
+            ' boot first_guest_trap pid=1 ' > build/cp3j/markers &
+          watcher=$!
+          deadline=$((SECONDS + 2850))
+          window=0
+          reason=container_exit
+          while [[ $(docker inspect -f '{{.State.Running}}' "$cid") == true ]]; do
+            if (( window == 0 )) && grep -q ' boot first_guest_trap pid=1 ' build/cp3j/markers; then
+              echo 'launchd trapped, starting CP3-J input window'
+              window=$((SECONDS + 680))
+              docker exec "$cid" python3 -Bu /tmp/cp3j-panel.py \
+                > "$dest/panel.jsonl" 2> "$dest/panel-errors.txt" &
+              client=$!
+            fi
+            date -u +%FT%T.%NZ >> "$pub/processes.log"
+            docker top "$cid" -eo pid,ppid,stat,comm >> "$pub/processes.log" || break
+            if (( SECONDS >= deadline )); then reason=time_limit; break; fi
+            if (( window > 0 )); then
+              if grep -Fq '"kind": "end"' "$dest/panel.jsonl"; then reason=sequence_complete; break; fi
+              if (( SECONDS >= window )); then reason=guest_window; break; fi
+            fi
+            sleep 5
+          done
+          touch "$donefile"
+          wait "$monitor" || echo 'host observer failed' > "$pub/monitor-error"
+          date -u +%FT%T.%NZ > "$pub/stop-request.utc"
+          if [[ $(docker inspect -f '{{.State.Running}}' "$cid") == true ]]; then
+            [[ "$reason" != container_exit ]] || reason=collector_error
+            docker stop -t 10 "$cid" >/dev/null
+          fi
+          trap - EXIT
+          wait "$watcher" || echo 'no marker' > "$pub/watcher-error"
+          echo "$reason" > "$pub/stop-reason"
+          docker inspect -f '{{json .State}}' "$cid" > "$pub/state.json"
+          docker logs --timestamps "$cid" > "$dest/stdout.log" 2> "$dest/stderr.log"
+          if (( window )); then
+            wait "$client" || echo 'client interrupted' > "$pub/client-error"
+            mkdir "$dest/frames"
+            while IFS= read -r name; do
+              [[ "$name" =~ ^sample-[a-z0-9-]+\.png$ ]] || continue
+              docker cp "$cid:/tmp/cp3h-panel/$name" "$dest/frames/$name" || echo "$name" >> "$pub/missing-samples"
+            done < <(jq -r 'select(.kind=="sample") | .name' "$dest/panel.jsonl")
+          fi
+          # Only kernel messages relevant to OOM, watchdogs or these processes.
+          pattern='oom|out of memory|killed process|watchdog|preferences|springboard|backboardd|lockdownd|memory cgroup'
+          set +e
+          sudo -n journalctl -k --no-pager -o short-monotonic --since="@$epoch" 2>"$dest/journal-errors.txt" \
+            | grep -aiE "$pattern" > "$dest/kernel.log"
+          echo "journalctl and grep: ${PIPESTATUS[*]}" > "$pub/kernel-status"
+          sudo -n dmesg --color=never --since="$(date -d "@$epoch" '+%Y-%m-%d %H:%M:%S')" 2>"$dest/dmesg-errors.txt" \
+            | grep -aiE "$pattern" > "$dest/dmesg.log"
+          echo "dmesg and grep: ${PIPESTATUS[*]}" >> "$pub/kernel-status"
+          exit 0
+      - name: Save timestamps and public metadata
+        if: always() && steps.cold.outcome == 'success'
+        run: |
+          pub="$RUNNER_TEMP/public"
+          dest="$RUNNER_TEMP/private"
+          cp "$pub/state.json" "$pub/stop-reason" "$dest/"
+          python3 scripts/summarize-linux-boot.py "$dest" || status=$?
+          mv "$dest/events.log" "$dest/summary.json" "$pub/"
+          if [[ -s "$dest/panel.jsonl" ]]; then
+            jq -s '{frames:([.[]|select(.kind=="frame")]|length), unique:([.[]|select(.kind=="frame")|.sha256]|unique|length),
+              actions:[.[]|select(.kind=="sample" or .kind=="sent" or .kind=="end" or .kind=="skip" or .kind=="aborted" or .kind=="recovery")]}' \
+              "$dest/panel.jsonl" > "$pub/panel-summary.json"
+          fi
+          if [[ -s "$dest/host.jsonl" ]]; then
+            jq -c 'select(.kind=="enabled" or .kind=="unavailable" or .kind=="trace_unavailable" or .kind=="end")
+              | {kind,event,stop}' "$dest/host.jsonl" > "$pub/host-status.jsonl"
+          fi
+          test "${status:-0}" = 0
+          test "$(cat "$pub/stop-reason")" = sequence_complete
+          test ! -e "$pub/client-error"
+          test ! -e "$pub/monitor-error"
+          test ! -e "$pub/missing-samples"
+          jq -se '([.[]|select(.kind=="enabled")]|length)==9 and any(.[]; .kind=="end" and .stop)' "$pub/host-status.jsonl"
+          jq -se 'any(.[]; .kind=="store") and any(.[]; .kind=="threads" and any(.rows[]; .[0]=="Preferences"))' "$dest/panel.jsonl"
+          jq -se 'any(.[]; .kind=="rollup" and any(.rows[]; .comm=="Preferences" and .kib.Pss>0))' "$dest/host.jsonl"
+          jq -e 'any(.actions[]; .kind=="end" and .home)' "$pub/panel-summary.json" > /dev/null
+      - name: Encrypt raw logs, telemetry and screenshots
+        if: always() && steps.cold.outcome != 'skipped'
+        run: |
+          tar -cz -C "$RUNNER_TEMP/private" . | openssl cms -encrypt -binary -stream -aes-256-cbc \
+            -outform DER -out "$RUNNER_TEMP/cp3j.cms" "$RUNNER_TEMP/recipient.pem"
+          mv "$RUNNER_TEMP/cp3j.cms" "$RUNNER_TEMP/public/"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cp3j-cold-${{ matrix.cold }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/public/
+          if-no-files-found: error
+          retention-days: 30
