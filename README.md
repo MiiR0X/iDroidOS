@@ -4,7 +4,7 @@
 
 Initial target device: **Samsung Galaxy S23** (Snapdragon 8 Gen 2, Adreno 740, 8 GB RAM).
 
-> **ARM64 Linux research update · 16 December 2026.** Both CP3-J hosts opened Settings three times. On one host, RunningBoard terminated the first Settings process while search indexing continued past expiration. Both hosts recorded indexing failures. Neither reproduced the earlier wallpaper exception. [CP3-J evidence and limitations](docs/CHECKPOINT_3J_REPORT.md). Galaxy S23 installation and dual boot remain untested.
+> **ARM64 Linux research update · 17 December 2026.** Both [CP3-L hosts](docs/CHECKPOINT_3L_REPORT.md) reached Home and opened Settings three times. RunningBoard terminated the first Settings process on each host. Search indexing still failed after reopening Settings. Galaxy S23 installation and dual boot remain untested.
 
 See the [current repository status](docs/REPOSITORY_STATUS.md) for the verified state, evidence, and remaining diagnostic work.
 
@@ -44,6 +44,8 @@ The rows below describe the linked experiments. Each result applies to its teste
 | [CP3-H](https://github.com/MiiR0X/iDroidOS/actions/runs/49639881263) | **Partial.** Both runs preserved the General page across app switches. The earlier spontaneous SIGKILL did not recur. Three early exits remain unexplained. |
 | [CP3-I](https://github.com/MiiR0X/iDroidOS/actions/runs/49794844336) | **Partial.** Both hosts completed the switcher and memory tests. One spontaneous Settings termination was traced to RunningBoard. |
 | [CP3-J](https://github.com/MiiR0X/iDroidOS/actions/runs/49801276273) | **Partial.** Identified the overdue Settings task and the wallpaper metadata path in the earlier crashes. The cause of the missing metadata remains open. |
+| [CP3-K](docs/CHECKPOINT_3K_REPORT.md) | Neither host confirmed Home with three Spotlight jobs allowed. Both recorded repeated fileindexerd crashes. |
+| [CP3-L](docs/CHECKPOINT_3L_REPORT.md) | Both hosts confirmed Home with only IndexAgent allowed among those jobs. Settings still missed its background deadline on both. |
 | Galaxy S23 device validation | Not yet performed. |
 
 ### CP3-D: resolving the `tzinit` wait

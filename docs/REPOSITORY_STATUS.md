@@ -1,12 +1,18 @@
 # iDroidOS repository status
 
-Updated 16 December 2026.
+Updated 17 December 2026.
 
 ## Verified state
 
+[CP3-L](CHECKPOINT_3L_REPORT.md) reached Home and opened Settings three times on
+both hosts. With only IndexAgent allowed among the three Spotlight jobs,
+neither host launched fileindexerd. RunningBoard killed the first Settings
+process on both hosts. Both replacement processes reported 143 incomplete
+domains out of 143. The production configuration is unchanged.
+
 The [CP3-K Spotlight experiment](CHECKPOINT_3K_REPORT.md) failed on both hosts.
 The panel received one frame per host and never confirmed Home during observation.
-fileindexerd crashed repeatedly. CP3-J remains the last interactive baseline.
+fileindexerd crashed repeatedly. CP3-J is the unmodified control for CP3-K/L.
 
 Two native ARM64 Linux hosts completed [CP3-J](CHECKPOINT_3J_REPORT.md).
 One Settings process missed its background deadline while indexing search data.
@@ -47,8 +53,8 @@ stored by Actions for a limited retention period.
 
 ## Next diagnostic work
 
-1. Compare Spotlight service availability, indexing completion and background
-   task release in a controlled experiment with a disposable Data volume.
+1. Determine which job provides the IndexAgent endpoint and compare lookup
+   replies with the errors observed by Settings.
 2. Trace the full wallpaper descriptor path from creation to opening if the
    CollectionsPoster exception recurs.
 3. Repeat the memory test over more cycles.
