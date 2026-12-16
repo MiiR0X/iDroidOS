@@ -4,7 +4,7 @@
 
 Initial target device: **Samsung Galaxy S23** (Snapdragon 8 Gen 2, Adreno 740, 8 GB RAM).
 
-> **ARM64 Linux research update · 15 December 2026.** On the v0.9 research branch, two cold boots reached an interactive Home Screen. Both opened Settings by touch and returned to SpringBoard with an edge swipe. CP3-H also confirmed warm reopening, a return from Clock and a fresh Settings launch after a controlled termination. The full stability criterion was not met. [CP3-H evidence and limitations](https://github.com/MiiR0X/iDroidOS/blob/cp3h-lifecycle/docs/CHECKPOINT_3H_REPORT.md). These results apply to the cited Linux runner build. Galaxy S23 installation and dual boot remain untested.
+> **ARM64 Linux research update · 16 December 2026.** Both CP3-I cold boots completed nearly 18 minutes of interaction and idle checks. Selecting the Settings card and navigating back worked twice. On one host, `runningboardd` terminated Settings after a background assertion timed out. Settings reopened with a new PID. [CP3-I report](docs/CHECKPOINT_3I_REPORT.md). Galaxy S23 installation and dual boot remain untested.
 
 See the [current repository status](docs/REPOSITORY_STATUS.md) for the verified state, evidence, and remaining diagnostic work.
 
@@ -42,6 +42,7 @@ The rows below describe the linked experiments. Each result applies to its teste
 | [CP3-F](https://github.com/MiiR0X/iDroidOS/actions/runs/49625234189) | Both v0.9 runs showed the Home Screen. Each `lockdownd` instance acquired three descriptors and remained alive during observation. |
 | [CP3-G](https://github.com/MiiR0X/iDroidOS/actions/runs/49629979112) | Settings opened and returned to Home in both runs. In the second, the background app later received SIGKILL. |
 | [CP3-H](https://github.com/MiiR0X/iDroidOS/actions/runs/49639881263) | **Partial.** Both runs preserved the General page across app switches. The earlier spontaneous SIGKILL did not recur. Three early exits remain unexplained. |
+| [CP3-I](https://github.com/MiiR0X/iDroidOS/actions/runs/49794844336) | **Partial.** Both hosts completed the switcher and memory tests. One spontaneous Settings termination was traced to RunningBoard. |
 | Galaxy S23 device validation | Not yet performed. |
 
 ### CP3-D: resolving the `tzinit` wait
@@ -73,7 +74,7 @@ The [test revision](https://github.com/MiiR0X/iDroidOS/commit/fc0f942905a916104c
 
 In each run, the same Settings process handled the first three opens. Returning from World Clock with a horizontal swipe restored General. The app switcher displayed both cards, but the client skipped card selection because it could not identify a safe target. After a further 150 seconds on the Home Screen, the test client deliberately sent SIGKILL to the background Settings process. Both runs then produced a new process and a rendered Settings list.
 
-The CP3-G sender remains unknown. The CP3-H traces identify the test client and eight separate terminations of wallpaper extensions by `runningboardd` per run. Neither run showed a restart of SpringBoard, backboardd or lockdownd. H4 remains **FAIL** because `sysstatuscheck`, `prng_seedctl` and one `xpcproxy` instance returned unexplained nonzero exit codes during startup. The next diagnostic priority is a longer observation after one Home gesture without further input or a control signal.
+The CP3-G sender remains unknown. The CP3-H traces identify the test client and eight separate terminations of wallpaper extensions by `runningboardd` per run. Neither run showed a restart of SpringBoard, backboardd or lockdownd. H4 remains **FAIL** because `sysstatuscheck`, `prng_seedctl` and one `xpcproxy` instance returned unexplained nonzero exit codes during startup. [CP3-I](docs/CHECKPOINT_3I_REPORT.md) followed up on all three exits and extended the idle window to 240 seconds.
 
 See the [report](https://github.com/MiiR0X/iDroidOS/blob/cp3h-lifecycle/docs/CHECKPOINT_3H_REPORT.md) for the full results, exact SHA, limits and links to both diagnostic archives. Raw traces and frames are encrypted. The repository contains no firmware.
 
