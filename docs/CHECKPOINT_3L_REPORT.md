@@ -4,7 +4,9 @@
 
 ## Условия эксперимента
 
-[Workflow](../.github/workflows/cp3l-indexagent.yml) в ревизии `bab8caf7c10e75807b364bf88928671a20ba4cfe` рассчитан на две отдельные машины `ubuntu-24.04-arm` с нативным Docker и минимум 80 ГиБ свободного места. На каждой машине создаётся один контейнер с новым томом `/data`.
+Первая [попытка сборки](https://github.com/MiiR0X/iDroidOS/actions/runs/49903729698) на `bab8caf7c10e75807b364bf88928671a20ba4cfe` остановилась до создания контейнеров. При получении базовых образов Docker Hub ответил [HTTP 429](https://github.com/MiiR0X/iDroidOS/actions/runs/49903729698/job/153797652641) и [HTTP 401](https://github.com/MiiR0X/iDroidOS/actions/runs/49903729698/job/153797653318). Ни одной загрузки iOS в этой попытке не было.
+
+[Workflow](../.github/workflows/cp3l-indexagent.yml) использует отдельную конфигурацию клиента Docker и загружает публичные образы по SHA-256 из [журнала сборки CP3-J](https://github.com/MiiR0X/iDroidOS/actions/runs/49801276273/job/153433781281). На каждой из двух машин `ubuntu-24.04-arm` с нативным Docker и минимум 80 ГиБ свободного места создаётся один контейнер с новым томом `/data`.
 
 Перед сборкой на runner из `launchdDisabledLabels` удаляется только `com.apple.spotlight.IndexAgent`. Службы `com.apple.searchd` и `com.apple.corespotlightservice` остаются в списке. Дерево `kernel` совпадает с CP3-J (`ab113215bac48100fa8a27d39c7030410e24d480`). Подробная трассировка дополнительно охватывает процессы с именами `IndexAgent` и `fileindexerd`. Это нужно учитывать при сравнении времени.
 

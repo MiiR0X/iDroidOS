@@ -82,6 +82,25 @@ jobs:
           PY
           git diff -- tools/fwprep/launchd.go | tee "$RUNNER_TEMP/public/spotlight.diff"
           test "$(git diff --numstat)" = $'0\t1\ttools/fwprep/launchd.go'
+          # Public base images from CP3-J job 153433781281. Use an empty client
+          # config on this runner and accept only the same digests from mirrors.
+          export DOCKER_CONFIG="$RUNNER_TEMP/cp3l-docker"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          pull_base() {
+            local tag=$1 digest=$2 registry ref
+            for registry in docker.io/library mirror.gcr.io/library public.ecr.aws/docker/library; do
+              ref="$registry/${tag%:*}@sha256:$digest"
+              if docker pull "$ref"; then
+                docker tag "$ref" "$tag" || return 1
+                echo "$tag $ref" >> "$RUNNER_TEMP/public/bases.txt"
+                return 0
+              fi
+            done
+            return 1
+          }
+          pull_base gcc:14 ae5dd864170e7b0829922d8f25a9bf69443d304ef2b86aef6f86b858a4899779
+          pull_base golang:1.26 5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f
+          pull_base debian:bookworm-slim e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
           docker build -t cp3l .
           test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' cp3l)" = linux/arm64
           cid=$(docker create --security-opt seccomp=unconfined --log-driver=json-file \
