@@ -4,6 +4,10 @@ Updated 16 December 2026.
 
 ## Verified state
 
+The [CP3-K Spotlight experiment](CHECKPOINT_3K_REPORT.md) failed on both hosts.
+The panel received one frame per host and never confirmed Home during observation.
+fileindexerd crashed repeatedly. CP3-J remains the last interactive baseline.
+
 Two native ARM64 Linux hosts completed [CP3-J](CHECKPOINT_3J_REPORT.md).
 One Settings process missed its background deadline while indexing search data.
 The other reported the same expiration warning, ended the task and survived.
